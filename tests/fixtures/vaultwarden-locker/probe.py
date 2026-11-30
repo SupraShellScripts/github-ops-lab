@@ -170,6 +170,13 @@ def exercise(root, out, report):
                 report["stage"]="signup_"+owner+"_password_fields"
                 page.get_by_role("textbox",name="Master password * (required)",exact=True).fill(password)
                 page.get_by_role("textbox",name=re.compile("Confirm master password")).fill(password)
+                # The browser has intentionally no external network. Disable
+                # the optional breach lookup for random synthetic passwords only;
+                # this is not a production password policy recommendation.
+                breach=page.get_by_role("checkbox",name=re.compile("Check known data breaches"))
+                report["breach_checkbox_"+owner+"_initial"]=breach.is_checked()
+                if breach.is_checked(): breach.uncheck()
+                check("offline_synthetic_breach_lookup_disabled_"+owner,not breach.is_checked())
                 report["stage"]="signup_"+owner+"_submit"
                 page.get_by_role("button",name="Create account",exact=True).click()
                 # A transient toast is not the account-creation oracle. Require
