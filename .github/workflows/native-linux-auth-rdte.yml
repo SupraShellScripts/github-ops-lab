@@ -1,0 +1,56 @@
+name: Native Linux authentication primitives (disposable hosted VM)
+
+on:
+  push:
+    branches: [rdte/native-linux-auth-20261130]
+    paths:
+      - '.github/workflows/native-linux-auth-rdte.yml'
+      - 'tests/fixtures/native-linux-auth/probe.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-linux-auth-rdte
+  cancel-in-progress: false
+
+jobs:
+  native-linux:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/native-linux-auth-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - name: Checkout public synthetic fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/native-linux-auth
+      - name: Source and disposable runner preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          python3 -m py_compile tests/fixtures/native-linux-auth/probe.py
+          sudo -n true
+          sudo -n unshare --mount --propagation private /usr/bin/true
+      - name: Install stock public PAM test utility
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n apt-get update -qq
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pamtester
+          dpkg-query -W pamtester libpam0g libpam-modules
+      - name: Run native synthetic authentication lifecycle and Unix peer checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n /usr/bin/env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" /usr/bin/python3 -B tests/fixtures/native-linux-auth/probe.py "$RUNNER_TEMP/native-auth-report.json"
+      - name: Preserve bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-linux-auth-primitives
+          path: ${{ runner.temp }}/native-auth-report.json
+          if-no-files-found: warn
+          retention-days: 7
