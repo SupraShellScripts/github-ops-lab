@@ -1,0 +1,68 @@
+name: Actual stock TrueNAS 25.10.8 local account lifecycle
+
+on:
+  push:
+    branches: [rdte/truenas-stock-account-lifecycle-20261130]
+    paths:
+      - 'tests/fixtures/truenas-stock-account-lifecycle/**'
+      - '.github/workflows/truenas-stock-account-lifecycle-rdte.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stock-account-lifecycle-rdte
+  cancel-in-progress: false
+
+jobs:
+  stock-lifecycle:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/truenas-stock-account-lifecycle-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout public lifecycle fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/truenas-stock-account-lifecycle
+      - name: Fetch exact published disposable stock boot source only
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: SemperSupra/agent-dispatch
+          ref: c4b933939f4bd5f71ee22b0dc852d77178487623
+          path: stock-boot-source
+          persist-credentials: false
+          sparse-checkout: rdte/truenas-stock-preflight
+      - name: Admit KVM and check exact source before large ISO
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C stock-boot-source rev-parse HEAD)" = c4b933939f4bd5f71ee22b0dc852d77178487623
+          python3 -m py_compile tests/fixtures/truenas-stock-account-lifecycle/lifecycle.py
+          base=stock-boot-source/rdte/truenas-stock-preflight
+          python3 -m py_compile "$base"/{stock_first_boot,stock_auth_hil,root_kvm}.py
+          node --check "$base/browser_capture.cjs"
+          sudo -n python3 -B "$base/root_kvm.py"
+      - name: Install public QEMU and vendor protocol dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils python3-websocket
+          base=stock-boot-source/rdte/truenas-stock-preflight
+          python3 -B "$base/stock_auth_hil.py"
+          npm --prefix "$base" install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+      - name: Direct hosted stock install and fresh native account lifecycle
+        run: |
+          set -euo pipefail
+          sudo -n python3 -B tests/fixtures/truenas-stock-account-lifecycle/lifecycle.py "$PWD/stock-boot-source/rdte/truenas-stock-preflight"
+      - name: Retain actual stock browser and framebuffer evidence, no guest disk
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stock-truenas-account-lifecycle
+          path: |
+            stock-boot-source/rdte/truenas-stock-preflight/results/stock-auth-method-report.json
+            stock-boot-source/rdte/truenas-stock-preflight/results/truenas25.10.8-stock-disk-firstboot-*.png
+            stock-boot-source/rdte/truenas-stock-preflight/results/truenas25.10.8-bootstrap-login-readonly.png
+          if-no-files-found: warn
+          retention-days: 7
