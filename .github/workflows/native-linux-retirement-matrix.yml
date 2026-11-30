@@ -1,0 +1,211 @@
+name: Native Linux workcell retirement matrix
+on:
+  push:
+    branches: [experiment/native-linux-retirement-matrix-20261130]
+    paths: [.github/workflows/native-linux-retirement-matrix.yml]
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Native workcell retirement ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - name: Native account revocation and process retirement
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/retirement.py" <<'PY'
+          import grp, json, os, pathlib, platform, pwd, secrets, shutil, subprocess, sys, tempfile, time
+          report = {"schema": "native-workcell-retirement/1", "architecture": platform.machine(),
+                    "kernel": platform.release(), "expected_architecture": sys.argv[2],
+                    "scope": "owned stock Linux synthetic systemd units; not hostile containment",
+                    "status": "FAIL", "checks": [], "cleanup": []}
+          dest = pathlib.Path(sys.argv[1])
+          suffix = secrets.token_hex(5)
+          u,v,g,h,w = [p+suffix for p in ("tua","tub","tga","tgb","tgw")]
+          unit, sibling = ("test-retire-"+suffix+".service", "test-peer-"+suffix+".service")
+          owned_users, owned_groups, owned_units = [], [], []
+          root = None
+          def cmd(*args):
+              return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+          def must(*args):
+              r=cmd(*args)
+              if r.returncode:
+                  raise RuntimeError("native_command_failed")
+              return r.stdout.decode().strip()
+          def check(name, value, bucket="checks"):
+              report[bucket].append({"name":name,"pass":bool(value)})
+              if not value and bucket=="checks":
+                  raise RuntimeError("assertion_failed")
+          def exists(fn,name):
+              try:
+                  fn(name)
+                  return True
+              except KeyError:
+                  return False
+          def prop(name,key):
+              r=cmd("systemctl","show",name,"-p",key,"--value")
+              return r.stdout.decode().strip() if r.returncode==0 else ""
+          def wait_for(fn,seconds=12):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  value=fn()
+                  if value:
+                      return value
+                  time.sleep(.1)
+              return None
+          def starttime(pid):
+              try:
+                  return pathlib.Path("/proc",str(pid),"stat").read_text().rpartition(")")[2].split()[19]
+              except (OSError,IndexError):
+                  return None
+          def members(path):
+              try:
+                  return [int(x) for x in (path/"cgroup.procs").read_text().split()]
+              except FileNotFoundError:
+                  return []
+          def unitpath(name):
+              value=prop(name,"ControlGroup")
+              if value!="/system.slice/"+name:
+                  return None
+              return pathlib.Path("/sys/fs/cgroup"+value)
+          def launch(name,user,group,*argv):
+              owned_units.append(name)
+              must("systemd-run","--quiet","--unit="+name,"--property=User="+user,
+                   "--property=Group="+group,"--property=KillMode=control-group",
+                   "--property=TimeoutStopSec=3s","--property=RuntimeMaxSec=90s",
+                   "--property=NoNewPrivileges=yes",*argv)
+          def mark(phase):
+              tmp=root/"phase.next"
+              tmp.write_text(phase)
+              tmp.chmod(0o644)
+              tmp.replace(root/"phase")
+          def seen(marker):
+              return marker in resource.read_text().splitlines()
+          try:
+              check("native_architecture", platform.machine()==sys.argv[2])
+              check("systemd_and_cgroup_v2", pathlib.Path("/sys/fs/cgroup/cgroup.controllers").is_file()
+                    and pathlib.Path("/run/systemd/system").is_dir())
+              check("fixture_names_absent", not any(exists(pwd.getpwnam,x) for x in (u,v))
+                    and not any(exists(grp.getgrnam,x) for x in (g,h,w))
+                    and all(prop(x,"LoadState")=="not-found" for x in (unit,sibling)))
+              for name in (g,h,w):
+                  must("groupadd",name)
+                  owned_groups.append(name)
+              for name,group in ((u,g),(v,h)):
+                  must("useradd","-M","-g",group,"-s","/usr/sbin/nologin",name)
+                  owned_users.append(name)
+              must("usermod","-a","-G",w,u)
+              root=pathlib.Path(tempfile.mkdtemp(prefix="retirement-fixture-"))
+              root.chmod(0o755)
+              protected=root/"work"
+              protected.mkdir()
+              os.chown(protected,0,grp.getgrnam(w).gr_gid)
+              protected.chmod(0o2770)
+              resource=protected/"marker"
+              resource.write_text("")
+              os.chown(resource,0,grp.getgrnam(w).gr_gid)
+              resource.chmod(0o660)
+              peer=root/"peer"
+              peer.write_text("unchanged")
+              peer.chmod(0o600)
+              mark("initial")
+              worker=root/"worker.py"
+              worker.write_text("""import os, pathlib, sys, time
+          target, control = sys.argv[1:]
+          fd=os.open(target,os.O_WRONLY|os.O_APPEND)
+          if os.fork():
+              os.close(fd)
+              while True: time.sleep(.1)
+          os.write(fd,b"ready\\n")
+          last="initial"
+          while True:
+              phase=pathlib.Path(control).read_text()
+              if phase!=last:
+                  last=phase
+                  if phase in ("membership","acl"):
+                      try:
+                          with open(target,"ab") as f: f.write((phase+"-new-open-ok\\n").encode())
+                      except PermissionError:
+                          os.write(fd,(phase+"-new-open-denied\\n").encode())
+                      os.write(fd,(phase+"-retained-fd-ok\\n").encode())
+              time.sleep(.1)
+          """)
+              worker.chmod(0o644)
+              launch(unit,u,g,"/usr/bin/python3",str(worker),str(resource),str(root/"phase"))
+              launch(sibling,v,h,"/usr/bin/sleep","80")
+              check("actual_worker_ready",wait_for(lambda: seen("ready")))
+              path=unitpath(unit)
+              peerpath=unitpath(sibling)
+              check("owned_cgroups_bound",path is not None and peerpath is not None and path!=peerpath)
+              pids=wait_for(lambda: members(path) if len(members(path))==2 else None)
+              check("owned_parent_and_child",pids is not None)
+              identities={p:starttime(p) for p in pids}
+              check("process_incarnations_bound",all(identities.values()))
+              peerpids=wait_for(lambda: members(peerpath))
+              check("sibling_running",peerpids and len(peerpids)==1)
+              peeridentity={p:starttime(p) for p in peerpids}
+              check("sibling_cannot_open_assigned_file",cmd("runuser","-u",v,"--","test","-w",str(resource)).returncode!=0)
+              must("gpasswd","-d",u,w)
+              check("native_membership_removed",u not in grp.getgrnam(w).gr_mem)
+              check("fresh_process_denied_after_removal",cmd("runuser","-u",u,"--","test","-w",str(resource)).returncode!=0)
+              mark("membership")
+              check("existing_process_can_still_open",wait_for(lambda:seen("membership-new-open-ok")))
+              check("existing_descriptor_still_writable",seen("membership-retained-fd-ok") or wait_for(lambda:seen("membership-retained-fd-ok")))
+              protected.chmod(0o700)
+              resource.chmod(0o600)
+              mark("acl")
+              check("path_protection_denies_new_open",wait_for(lambda:seen("acl-new-open-denied")))
+              check("retained_descriptor_survives_acl",seen("acl-retained-fd-ok") or wait_for(lambda:seen("acl-retained-fd-ok")))
+              check("original_processes_live_before_stop",all(starttime(p)==t for p,t in identities.items()))
+              must("systemctl","stop",unit)
+              check("parent_and_child_retired",wait_for(lambda:all(starttime(p)!=t for p,t in identities.items())))
+              check("owned_cgroup_empty_or_removed",not members(path))
+              check("sibling_survives_scoped_stop",all(starttime(p)==t for p,t in peeridentity.items()) and bool(members(peerpath)))
+              check("sibling_bytes_unchanged",peer.read_text()=="unchanged")
+              stable=resource.read_bytes()
+              time.sleep(.5)
+              check("no_further_fixture_write",resource.read_bytes()==stable)
+              report["status"]="PASS"
+          except Exception as e:
+              report["failure_class"]=type(e).__name__
+          finally:
+              for name in owned_units:
+                  cmd("systemctl","stop",name)
+                  cmd("systemctl","reset-failed",name)
+              check("owned_units_retired",all(prop(x,"ActiveState") in ("inactive","") and not members(pathlib.Path("/sys/fs/cgroup/system.slice")/x) for x in owned_units),"cleanup")
+              if root is not None:
+                  shutil.rmtree(root,ignore_errors=True)
+              check("owned_files_absent",root is None or not root.exists(),"cleanup")
+              for name in reversed(owned_users):
+                  cmd("userdel",name)
+              for name in reversed(owned_groups):
+                  cmd("groupdel",name)
+              check("owned_users_absent",not any(exists(pwd.getpwnam,x) for x in owned_users),"cleanup")
+              check("owned_groups_absent",not any(exists(grp.getgrnam,x) for x in owned_groups),"cleanup")
+              if not all(c["pass"] for c in report["cleanup"]):
+                  report["status"]="FAIL"
+              dest.write_text(json.dumps(report,indent=2)+"\n")
+              dest.chmod(0o644)
+              print(json.dumps(report))
+          sys.exit(0 if report["status"]=="PASS" else 1)
+          PY
+          sudo -n python3 "$RUNNER_TEMP/retirement.py" "$RUNNER_TEMP/retirement-report.json" "$EXPECTED_ARCH"
+      - name: Retain bounded nonsecret receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retirement-${{ matrix.arch }}
+          path: ${{ runner.temp }}/retirement-report.json
+          if-no-files-found: warn
+          retention-days: 7
