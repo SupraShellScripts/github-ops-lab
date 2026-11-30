@@ -1,0 +1,156 @@
+name: Native Linux account lifecycle matrix
+on:
+  push:
+    branches: [experiment/native-linux-account-matrix-20261130]
+    paths: [.github/workflows/native-linux-account-matrix.yml]
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Native Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - name: Admit native architecture and PAM tooling
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          test "$(dpkg --print-architecture)" = "$(case "$EXPECTED_ARCH" in x86_64) echo amd64;; aarch64) echo arm64;; esac)"
+          sudo -n true
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends pamtester
+      - name: Native synthetic identity and resource lifecycle
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/native-account-probe.py" <<'PY'
+          import grp, json, os, pathlib, platform, pwd, secrets, shutil, subprocess, sys, tempfile
+          report_path = pathlib.Path(sys.argv[1])
+          report = {"schema": "native-linux-account-probe/v1", "architecture": platform.machine(),
+                    "kernel": platform.release(), "expected_architecture": sys.argv[2],
+                    "scope": "stock Linux primitives, synthetic accounts only",
+                    "checks": [], "cleanup": [], "status": "FAIL"}
+          suffix = secrets.token_hex(6)
+          u, v, g, h, w = [p + suffix for p in ("tua", "tub", "tga", "tgb", "tgw")]
+          service = pathlib.Path("/etc/pam.d") / ("test-account-" + suffix)
+          temp = None
+          admitted = False
+          owned_service = False
+          owned_users, owned_groups = [], []
+          def run(*args, data=None):
+              return subprocess.run(args, input=data, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=30)
+          def must(*args, data=None):
+              if run(*args, data=data).returncode:
+                  raise RuntimeError("native_command_failed")
+          def check(name, value, target="checks"):
+              report[target].append({"name": name, "pass": bool(value)})
+              if not value and target == "checks":
+                  raise RuntimeError("assertion_failed")
+          def exists(fn, name):
+              try:
+                  fn(name)
+                  return True
+              except KeyError:
+                  return False
+          def auth(user, password):
+              return run("pamtester", service.name, user, "authenticate", "acct_mgmt",
+                         data=(password + "\n").encode()).returncode == 0
+          def act(user, *args):
+              return run("runuser", "-u", user, "--", *args).returncode == 0
+          try:
+              check("native_architecture", platform.machine() == sys.argv[2])
+              check("fixture_names_absent", not any(exists(pwd.getpwnam, x) for x in (u,v))
+                    and not any(exists(grp.getgrnam, x) for x in (g,h,w)) and not service.exists())
+              admitted = True
+              for name in (g,h,w):
+                  must("groupadd", name)
+                  owned_groups.append(name)
+              for name, group in ((u,g),(v,h)):
+                  must("useradd", "-M", "-g", group, "-s", "/usr/sbin/nologin", name)
+                  owned_users.append(name)
+              check("native_nss_users_and_groups", all(exists(pwd.getpwnam, x) for x in (u,v))
+                    and all(exists(grp.getgrnam, x) for x in (g,h,w)))
+              with service.open("x") as f:
+                  owned_service = True
+                  f.write("auth required pam_unix.so\naccount required pam_unix.so\n")
+              os.chmod(service, 0o644)
+              password = secrets.token_urlsafe(32)
+              must("chpasswd", data=(u + ":" + password + "\n").encode())
+              check("correct_password_native_pam", auth(u,password))
+              check("incorrect_password_denied", not auth(u,secrets.token_urlsafe(32)))
+              must("usermod", "-L", u)
+              check("locked_password_denied", not auth(u,password))
+              must("usermod", "-U", u)
+              check("unlocked_password_accepted", auth(u,password))
+              must("chage", "-E", "1", u)
+              check("expired_account_denied", not auth(u,password))
+              must("chage", "-E", "-1", u)
+              check("account_restored", auth(u,password))
+              new_password = secrets.token_urlsafe(32)
+              must("chpasswd", data=(u + ":" + new_password + "\n").encode())
+              check("old_password_denied", not auth(u,password))
+              check("new_password_accepted", auth(u,new_password))
+              must("usermod", "-a", "-G", w, u)
+              check("native_membership_readback", u in grp.getgrnam(w).gr_mem and v not in grp.getgrnam(w).gr_mem)
+              temp = pathlib.Path(tempfile.mkdtemp(prefix="native-account-probe-"))
+              os.chmod(temp, 0o711)
+              resource = temp / "owned-work"
+              resource.mkdir()
+              os.chown(resource, 0, grp.getgrnam(w).gr_gid)
+              os.chmod(resource, 0o2770)
+              check("assigned_user_can_write", act(u,"touch",str(resource / "marker")))
+              check("sibling_user_denied", not act(v,"touch",str(resource / "sibling")))
+              check("created_file_group_inherited", (resource / "marker").stat().st_gid == grp.getgrnam(w).gr_gid)
+              must("gpasswd", "-d", u, w)
+              check("membership_removal_readback", u not in grp.getgrnam(w).gr_mem)
+              check("new_process_after_removal_denied", not act(u,"touch",str(resource / "after")))
+              must("usermod", "-a", "-G", w, u)
+              check("membership_regrant_readback", u in grp.getgrnam(w).gr_mem)
+              check("regranted_user_can_write", act(u,"touch",str(resource / "restored")))
+              report["status"] = "PASS"
+          except Exception as e:
+              report["failure_class"] = type(e).__name__
+          finally:
+              if temp is not None:
+                  shutil.rmtree(temp, ignore_errors=True)
+              if owned_service:
+                  service.unlink(missing_ok=True)
+              if admitted:
+                  for name in (u,v):
+                      if exists(pwd.getpwnam,name):
+                          run("userdel", name)
+                  for name in (w,h,g):
+                      if exists(grp.getgrnam,name):
+                          run("groupdel", name)
+                  check("owned_users_absent", not any(exists(pwd.getpwnam,x) for x in (u,v)), "cleanup")
+                  check("owned_groups_absent", not any(exists(grp.getgrnam,x) for x in (g,h,w)), "cleanup")
+                  check("owned_pam_service_absent", not service.exists(), "cleanup")
+                  check("owned_resource_absent", temp is None or not temp.exists(), "cleanup")
+              if not all(c["pass"] for c in report["cleanup"]):
+                  report["status"] = "FAIL"
+              report_path.write_text(json.dumps(report,indent=2)+"\n")
+              os.chmod(report_path,0o644)
+              print(json.dumps(report))
+          sys.exit(0 if report["status"] == "PASS" else 1)
+          PY
+          sudo -n python3 "$RUNNER_TEMP/native-account-probe.py" "$RUNNER_TEMP/native-account-report.json" "$EXPECTED_ARCH"
+      - name: Retain nonsecret native receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-account-${{ matrix.arch }}
+          path: ${{ runner.temp }}/native-account-report.json
+          if-no-files-found: warn
+          retention-days: 7
