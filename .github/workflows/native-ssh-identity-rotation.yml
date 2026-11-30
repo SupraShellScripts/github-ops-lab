@@ -19,6 +19,23 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 8
     steps:
+      - name: Admit stock OpenSSH prerequisites on disposable runner
+        run: |
+          set -eu
+          printf 'sshd_binary_before=%s\n' "$(test -x /usr/sbin/sshd && echo present || echo absent)"
+          printf 'privsep_directory_before=%s\n' "$(test -d /run/sshd && echo present || echo absent)"
+          if ! test -x /usr/sbin/sshd; then
+            sudo -n apt-get update -qq
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server
+          fi
+          if ! test -d /run/sshd; then
+            sudo -n install -d -m 0755 /run/sshd
+            touch "$RUNNER_TEMP/owned-sshd-directory"
+          fi
+          test -x /usr/sbin/sshd
+          test -d /run/sshd
+          getent passwd sshd >/dev/null
+          /usr/bin/ssh -V
       - name: Execute stock loopback OpenSSH workload lifecycle
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
@@ -166,6 +183,13 @@ jobs:
           sys.exit(0 if report["status"]=="PASS" else 1)
           PY
           sudo -n python3 "$RUNNER_TEMP/ssh-rotation.py" "$RUNNER_TEMP/ssh-rotation-report.json" "$EXPECTED_ARCH"
+      - name: Remove only owned privilege-separation directory
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/owned-sshd-directory"; then
+            sudo -n rmdir /run/sshd
+            rm "$RUNNER_TEMP/owned-sshd-directory"
+          fi
       - name: Retain redacted receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
