@@ -116,7 +116,22 @@ def exercise(root,archive,out,report):
         shared_commit=git("rev-parse","HEAD").decode().strip()
         check("shared_revision_committed",git("show",shared_commit+":"+name+".gpg")==shared)
         report["stage"]="remove_recipient"
-        gp(a,"recipients","remove","--force",bf)
+        # AddRecipient canonicalizes the input (GPG may add a 0x prefix).
+        # Use the exact literal recorded by the upstream recipient store.
+        recipient_lines=[line.strip() for line in (store/".gpg-id").read_text().splitlines() if line.strip() and not line.startswith("#")]
+        matches=[line for line in recipient_lines if line.removeprefix("0x").upper()==bf]
+        check("exact_recipient_id_recorded",len(matches)==1 and len(recipient_lines)==2)
+        removal=gp(a,"recipients","remove","--store","","--force",matches[0],ok=False)
+        if removal.returncode!=0:
+            raw=(removal.stdout+removal.stderr).lower()
+            report["observations"]["remove_error_category"]=next((label for phrase,label in
+                [(b"recipient not in store","recipient_not_found"),(b"cannot remove all recipients","all_recipients"),
+                 (b"failed to commit","commit_failed"),(b"failed to add file","git_stage_failed"),
+                 (b"failed to save recipients","save_failed"),(b"reencrypt","reencryption_failed"),
+                 (b"failed to encrypt","encrypt_failed"),(b"failed to decrypt","decrypt_failed")]
+                if phrase in raw),"unclassified")
+            report["observations"]["remove_exit_code"]=removal.returncode
+            raise Failure("recipient_removal_failed")
         check("removed_b_current_cipher_denied",unreadable(b,cipher.read_bytes()))
         check("removed_b_historical_git_cipher_still_decrypts",readable(b,git("show",shared_commit+":"+name+".gpg"),first))
         # Removing a recipient is not credential rotation. Retained versions
@@ -169,9 +184,10 @@ def exercise(root,archive,out,report):
         check("transcript_no_synthetic_secrets",all(x not in text.encode() for x in all_secrets))
         (out/"sanitized-cli-transcript.txt").write_text(text)
     finally:
+        cleanup=[]
         for env in (a,b):
-            call(["/usr/bin/gpgconf","--kill","all"],env,ok=False,timeout=10)
-        report["cleanup"]["owned_gpg_agents_kill_requested"]=True
+            cleanup.append(call(["/usr/bin/gpgconf","--kill","all"],env,ok=False,timeout=10).returncode==0)
+        report["cleanup"]["owned_gpg_agents_stop_commands_succeeded"]=all(cleanup)
 
 def main():
     if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" or os.geteuid()==0:
@@ -182,11 +198,14 @@ def main():
     report={"schema":"public.gopass-locker/v1","synthetic_only":True,"product_tested":False,
             "checks":{},"observations":{},"cleanup":{},"status":"FAIL","stage":"admission"}
     try:
-        with tempfile.TemporaryDirectory(prefix="gopass-rdte-") as tmp:exercise(Path(tmp),archive,out,report)
-        report["cleanup"]["owned_keyrings_store_scratch_removed"]=not Path(tmp).exists()
+        with tempfile.TemporaryDirectory(prefix="gopass-rdte-") as tmp:
+            try: exercise(Path(tmp),archive,out,report)
+            finally: owned=Path(tmp)
+        report["cleanup"]["owned_keyrings_store_scratch_removed"]=not owned.exists()
         if not all(report["cleanup"].values()):raise Failure("cleanup")
         report["status"]="PASS_UPSTREAM_ENCRYPTED_LOCKER_ONLY"
     except Exception as e:
+        if "owned" in locals(): report["cleanup"]["owned_keyrings_store_scratch_removed"]=not owned.exists()
         report["failure_class"]=type(e).__name__
         if isinstance(e,Failure):report["first_failure"]=str(e)
     (out/"report.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
