@@ -1,0 +1,55 @@
+name: Actual public gopass encrypted locker qualification
+
+on:
+  push:
+    branches: [rdte/gopass-encrypted-locker-20261130]
+    paths:
+      - 'tests/fixtures/gopass-encrypted-locker/**'
+      - '.github/workflows/gopass-encrypted-locker-rdte.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gopass-encrypted-locker-rdte
+  cancel-in-progress: false
+
+jobs:
+  locker:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/gopass-encrypted-locker-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout public fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/gopass-encrypted-locker
+      - name: Admit disposable ordinary runner and verify source
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          gpg --version | head -n 1
+          git --version
+          python3 -m py_compile tests/fixtures/gopass-encrypted-locker/probe.py
+      - name: Obtain exact upstream public release
+        run: |
+          set -euo pipefail
+          umask 077
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 120 --output "$RUNNER_TEMP/gopass.tar.gz" https://github.com/gopasspw/gopass/releases/download/v1.17.5/gopass-1.17.5-linux-amd64.tar.gz
+          echo "956a8492d154245f29df481aa3cc6439789a047e1d942aeccc2daf2a6a94daa4  $RUNNER_TEMP/gopass.tar.gz" | sha256sum -c -
+      - name: Actual encrypted store, sharing, rotation and historical revocation tests
+        run: |
+          python3 -B tests/fixtures/gopass-encrypted-locker/probe.py "$RUNNER_TEMP/gopass.tar.gz" "$RUNNER_TEMP/gopass-evidence"
+      - name: Retain finite report and sanitized actual CLI evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gopass-locker-evidence
+          path: ${{ runner.temp }}/gopass-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove owned download
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/gopass.tar.gz"
