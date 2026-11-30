@@ -137,6 +137,8 @@ def exercise(root, out, report):
                 page=ctx.new_page()
                 page.set_default_timeout(25000)
                 page.goto(endpoint+"/",wait_until="domcontentloaded")
+                expect(page.get_by_role("button",name="Continue",exact=True)).to_be_visible(timeout=30000)
+                check("browser_secure_context",page.evaluate("window.isSecureContext && !!crypto.subtle"))
                 return ctx,page
             def toast(page,text):
                 node=page.locator("bit-toast").filter(has_text=text)
@@ -146,6 +148,19 @@ def exercise(root, out, report):
                     close.click(force=True)
             def signup(page,owner):
                 email,display,password=accounts[owner]
+                # Observe finite status/path categories only, never raw request
+                # bodies, query, credentials, response bodies or console text.
+                events=[]; errors=[]
+                def observe_response(response):
+                    for label,route in (("send_verification","/identity/accounts/register/send-verification-email"),("finish","/identity/accounts/register/finish"),("login","/identity/connect/token"),("legacy_register","/api/accounts/register")):
+                        if response.url.split("?",1)[0].endswith(route):
+                            events.append({"operation":label,"status":response.status})
+                def observe_error(error):
+                    raw=str(error).lower()
+                    category=next((v for v in ("crypto","wasm","webassembly","network","fetch","worker","password","typeerror") if v in raw),"other")
+                    errors.append(category)
+                page.on("response",observe_response)
+                page.on("pageerror",observe_error)
                 report["stage"]="signup_"+owner+"_open"
                 page.get_by_role("link",name="Create account").click()
                 page.get_by_label(re.compile("Email address")).fill(email)
@@ -162,14 +177,25 @@ def exercise(root, out, report):
                 try:
                     expect(page.get_by_role("button",name="New item",exact=True)).to_be_visible(timeout=35000)
                 except Exception:
+                    report["signup_http"]=events[:20]
+                    report["signup_error_categories"]=errors[:20]
                     report["signup_observation"]={"vault_title":bool(re.search("Vaults",page.title())),
                         "login_heading":page.get_by_role("heading",name="Log in",exact=True).count()>0,
                         "master_password_visible":page.get_by_role("textbox",name="Master password * (required)",exact=True).count()>0,
                         "known_success_toast":page.locator("bit-toast").filter(has_text="Your new account has been created").count()>0,
                         "known_invalid_email":page.get_by_text(re.compile("invalid email",re.I)).count()>0,
-                        "known_password_policy":page.get_by_text(re.compile("password must|password requirements",re.I)).count()>0}
+                        "known_password_policy":page.get_by_text(re.compile("password must|password requirements",re.I)).count()>0,
+                        "known_registration_denied":page.get_by_text(re.compile("registration not allowed|already exists",re.I)).count()>0,
+                        "known_network_error":page.get_by_text(re.compile("network error|unexpected error|failed to fetch",re.I)).count()>0}
+                    # No credentials or raw errors in retained images. Mask all
+                    # form inputs and alerts. Screenshot must be finite synthetic UI.
+                    page.screenshot(path=str(out/("signup-"+owner+"-failure-masked.png")),full_page=True,
+                        mask=[page.locator("input"),page.locator("textarea"),page.locator("bit-toast"),page.locator("[role=alert]")])
                     raise
+                report["signup_http_"+owner]=events[:20]
                 report["stage"]="signup_"+owner+"_vault_visible"
+                page.remove_listener("response",observe_response)
+                page.remove_listener("pageerror",observe_error)
             def login(page,owner):
                 email,_,password=accounts[owner]
                 report["stage"]="login_"+owner+"_start"
