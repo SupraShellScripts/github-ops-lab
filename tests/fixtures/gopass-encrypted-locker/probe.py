@@ -107,6 +107,11 @@ def exercise(root,archive,out,report):
         check("owner_a_decrypt_positive",readable(a,cipher.read_bytes(),first))
         check("unrelated_key_b_decrypt_denied",unreadable(b,cipher.read_bytes()))
         report["stage"]="sharing"
+        def stored_recipients():
+            # Match upstream Unmarshal: strip inline comments and whitespace.
+            return {line.split("#",1)[0].strip() for line in (store/".gpg-id").read_text().splitlines() if line.split("#",1)[0].strip()}
+        before_recipients=stored_recipients()
+        check("one_original_recipient",len(before_recipients)==1)
         public_b=gpg(b,"--export",bf).stdout
         gpg(a,"--import",data=public_b)
         gp(a,"recipients","add","--force",bf)
@@ -118,10 +123,17 @@ def exercise(root,archive,out,report):
         report["stage"]="remove_recipient"
         # AddRecipient canonicalizes the input (GPG may add a 0x prefix).
         # Use the exact literal recorded by the upstream recipient store.
-        recipient_lines=[line.strip() for line in (store/".gpg-id").read_text().splitlines() if line.strip() and not line.startswith("#")]
-        matches=[line for line in recipient_lines if line.removeprefix("0x").upper()==bf]
-        check("exact_recipient_id_recorded",len(matches)==1 and len(recipient_lines)==2)
-        removal=gp(a,"recipients","remove","--store","","--force",matches[0],ok=False)
+        after_recipients=stored_recipients()
+        added=after_recipients-before_recipients
+        check("exact_recipient_id_recorded",len(added)==1 and len(after_recipients)==2 and before_recipients<=after_recipients)
+        literal=next(iter(added))
+        # Verify the exact stored literal resolves to B's primary fingerprint,
+        # regardless of whether the donor used a short ID, email or full ID.
+        listed=gpg(a,"--with-colons","--fingerprint","--list-keys",literal).stdout.decode().splitlines()
+        fingerprints=[line.split(":")[9] for line in listed if line.startswith("fpr:")]
+        check("stored_literal_resolves_to_added_key",sum(line.startswith("pub:") for line in listed)==1 and fingerprints[0]==bf)
+        report["observations"]["added_recipient_identifier_length"]=len(literal)
+        removal=gp(a,"recipients","remove","--store","","--force",literal,ok=False)
         if removal.returncode!=0:
             raw=(removal.stdout+removal.stderr).lower()
             report["observations"]["remove_error_category"]=next((label for phrase,label in
