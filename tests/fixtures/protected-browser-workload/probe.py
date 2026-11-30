@@ -95,16 +95,21 @@ CSS=""":root{color-scheme:light dark;--bg:#f4f6f9;--paper:#fff;--ink:#172438;--m
 def render(lang,detail=False,denied=False):
     t=TEXT[lang]
     nav=" ".join(f'<a href="/{l}/index.html" lang="{l}"'+(' aria-current="page"' if l==lang else '')+f'>{label}</a>' for l,label in (("en","English"),("de","Deutsch"),("th","ไทย")))
-    title=t[9] if denied else (t[6] if detail else t[0])
+    title=t[10] if denied else (t[6] if detail else t[0])
+    skip,language,reference,identity,access_only,footer={
+      "en":("Skip to content","Language","REFERENCE WORKLOAD","Identity","Access only","Disposable public reference"),
+      "de":("Zum Inhalt springen","Sprache","REFERENZARBEITSLAST","Identität","Nur Zugriff","Temporäre öffentliche Referenz"),
+      "th":("ข้ามไปยังเนื้อหา","ภาษา","งานอ้างอิง","ตัวตน","อนุญาตการเข้าถึงเท่านั้น","ตัวอย่างสาธารณะชั่วคราว")
+    }[lang]
     if denied:
         # Self-contained denied page: no authenticated subresources.
-        body=f'<section class="panel"><p class="state bad">HTTP 403</p><p>{t[10]}</p><a class="action" href="/{lang}/index.html">{t[11]}</a></section>'
+        body=f'<section class="panel"><p class="state bad">HTTP 403</p><p>{t[11]}</p><a class="action" href="/{lang}/index.html">{t[12]}</a></section>'
     elif detail:
-        body=f'<section class="panel"><p class="state">{t[8]}</p><dl><dt>HTTP</dt><dd>200</dd><dt>TLS</dt><dd>HTTPS</dd><dt>Identity</dt><dd>Access only</dd></dl><a class="action" href="/{lang}/index.html">{t[7]}</a></section>'
+        body=f'<section class="panel"><p class="state">{t[9]}</p><dl><dt>HTTP</dt><dd>200</dd><dt>TLS</dt><dd>HTTPS</dd><dt>{identity}</dt><dd>{access_only}</dd></dl><a class="action" href="/{lang}/index.html">{t[7]}</a></section>'
     else:
-        body=f'<section class="panel"><p class="state">{t[2]} · HTTP 200</p><p>{t[3]}</p><h2>{t[4]}</h2><p>{t[8]}</p><a class="action" href="/{lang}/details.html">{t[5]}</a></section><p class="meta">{t[7]}</p>'
+        body=f'<section class="panel"><p class="state">{t[2]} · HTTP 200</p><p>{t[3]}</p><h2>{t[4]}</h2><p>{t[9]}</p><a class="action" href="/{lang}/details.html">{t[5]}</a></section><p class="meta">{t[8]}</p>'
     style=f"<style>{CSS}</style>" if denied else '<link rel="stylesheet" href="/assets/main.css">'
-    return f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{html.escape(title)}</title>{style}</head><body><a class="skip" href="#main">Skip to content</a><header><div class="wrap"><p class="eyebrow">{t[1]}</p><nav aria-label="Language">{nav}</nav></div></header><main class="wrap" id="main"><p class="eyebrow">REFERENCE WORKLOAD</p><h1>{title}</h1>{body}</main><footer><div class="wrap meta">NGINX · HTTPS · Disposable public reference</div></footer></body></html>'
+    return f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{html.escape(title)}</title>{style}</head><body><a class="skip" href="#main">{skip}</a><header><div class="wrap"><p class="eyebrow">{t[1]}</p><nav aria-label="{language}">{nav}</nav></div></header><main class="wrap" id="main"><p class="eyebrow">{reference}</p><h1>{title}</h1>{body}</main><footer><div class="wrap meta">NGINX · HTTPS · {footer}</div></footer></body></html>'
 
 def execute(root,out,report):
     def check(name,condition):
@@ -265,7 +270,7 @@ server {{
             page=ctx.new_page()
             auth.stop()
             response=page.goto(origin_url+"/en/index.html",wait_until="networkidle")
-            check("backend_stopped_denied",response.status==403 and page.locator("h1").inner_text()==TEXT["en"][9])
+            check("backend_stopped_denied",response.status==403 and page.locator("h1").inner_text()==TEXT["en"][10])
             page.screenshot(path=str(out/"backend-unavailable.png"),full_page=True)
             auth.start()
             response=page.goto(origin_url+"/en/index.html",wait_until="networkidle")
