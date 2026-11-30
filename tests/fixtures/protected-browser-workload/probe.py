@@ -109,7 +109,7 @@ def render(lang,detail=False,denied=False):
     else:
         body=f'<section class="panel"><p class="state">{t[2]} · HTTP 200</p><p>{t[3]}</p><h2>{t[4]}</h2><p>{t[9]}</p><a class="action" href="/{lang}/details.html">{t[5]}</a></section><p class="meta">{t[8]}</p>'
     style=f"<style>{CSS}</style>" if denied else '<link rel="stylesheet" href="/assets/main.css">'
-    return f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{html.escape(title)}</title>{style}</head><body><a class="skip" href="#main">{skip}</a><header><div class="wrap"><p class="eyebrow">{t[1]}</p><nav aria-label="{language}">{nav}</nav></div></header><main class="wrap" id="main"><p class="eyebrow">{reference}</p><h1>{title}</h1>{body}</main><footer><div class="wrap meta">NGINX · HTTPS · {footer}</div></footer></body></html>'
+    return f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{html.escape(title)}</title>{style}</head><body><a class="skip" href="#main">{skip}</a><header><div class="wrap"><p class="eyebrow">{t[1]}</p><nav aria-label="{language}">{nav}</nav></div></header><main class="wrap" id="main" tabindex="-1"><p class="eyebrow">{reference}</p><h1>{title}</h1>{body}</main><footer><div class="wrap meta">NGINX · HTTPS · {footer}</div></footer></body></html>'
 
 def execute(root,out,report):
     def check(name,condition):
@@ -155,6 +155,7 @@ server {{
 server {{
  listen 127.0.0.1:{originport};
  root {site};
+ types {{ text/html html; text/css css; text/plain txt; }}
  location / {{
   if ($http_authorization != "") {{ return 418; }}
   if ($http_remote_user != "") {{ return 418; }}
@@ -242,16 +243,26 @@ server {{
                 label=f"{lang}-{w}-{theme}"
                 ctx=context(w,h,theme)
                 page=ctx.new_page()
+                css=[]
+                def collect_css(response):
+                    if response.url==origin_url+"/assets/main.css":
+                        css.append((response.status,response.headers.get("content-type","").split(";")[0].lower()))
+                page.on("response",collect_css)
                 response=page.goto(origin_url+f"/{lang}/index.html",wait_until="networkidle",timeout=15000)
                 check(label+"_real_navigation",response.status==200 and page.locator("h1").inner_text()==TEXT[lang][0])
                 check(label+"_document_language",page.locator("html").get_attribute("lang")==lang)
                 check(label+"_one_main_and_heading",page.locator("main").count()==1 and page.locator("h1").count()==1)
                 check(label+"_no_horizontal_overflow",page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                check(label+"_css_http_mime",css==[(200,"text/css")])
+                expected_background="rgb(17, 27, 41)" if theme=="dark" else "rgb(244, 246, 249)"
+                check(label+"_computed_theme",page.evaluate("getComputedStyle(document.body).backgroundColor")==expected_background)
+                check(label+"_computed_layout",page.locator("main .action").evaluate("(el) => el.getBoundingClientRect().height >= 44 && getComputedStyle(el).display === 'inline-flex'") and page.locator(".panel").evaluate("(el) => getComputedStyle(el).borderTopWidth === '1px'"))
                 page.keyboard.press("Tab")
                 check(label+"_keyboard_skip",page.evaluate("document.activeElement.classList.contains('skip')"))
                 page.keyboard.press("Enter")
-                page.locator("main .action").focus()
-                check(label+"_keyboard_focus",page.evaluate("document.activeElement.classList.contains('action')"))
+                check(label+"_skip_destination",page.evaluate("document.activeElement.id === 'main'"))
+                page.keyboard.press("Tab")
+                check(label+"_keyboard_focus",page.evaluate("document.activeElement.classList.contains('action') && getComputedStyle(document.activeElement).outlineStyle === 'solid'"))
                 page.screenshot(path=str(out/(label+".png")),full_page=True)
                 page.keyboard.press("Enter")
                 page.wait_for_url("**/details.html")
@@ -271,10 +282,12 @@ server {{
             auth.stop()
             response=page.goto(origin_url+"/en/index.html",wait_until="networkidle")
             check("backend_stopped_denied",response.status==403 and page.locator("h1").inner_text()==TEXT["en"][10])
+            check("denied_computed_style",page.evaluate("getComputedStyle(document.body).backgroundColor")== "rgb(244, 246, 249)")
             page.screenshot(path=str(out/"backend-unavailable.png"),full_page=True)
             auth.start()
             response=page.goto(origin_url+"/en/index.html",wait_until="networkidle")
             check("backend_restart_recovers",response.status==200 and page.locator("h1").inner_text()==TEXT["en"][0])
+            check("recovered_computed_style",page.evaluate("getComputedStyle(document.body).backgroundColor")== "rgb(244, 246, 249)")
             page.screenshot(path=str(out/"backend-recovered.png"),full_page=True)
             ctx.close()
             browser.close()
