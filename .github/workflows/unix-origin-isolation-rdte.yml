@@ -1,0 +1,60 @@
+name: Public Unix origin isolation and protected file download
+
+on:
+  push:
+    branches: [rdte/unix-origin-isolation-20261130]
+    paths:
+      - '.github/workflows/unix-origin-isolation-rdte.yml'
+      - 'tests/fixtures/protected-browser-workload/origin_isolation.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unix-origin-isolation-rdte
+  cancel-in-progress: false
+
+jobs:
+  native-origin:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/unix-origin-isolation-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - name: Checkout public synthetic fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/protected-browser-workload
+      - name: Verify hosted runner and source
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          sudo -n true
+          python3 -m py_compile tests/fixtures/protected-browser-workload/{probe,origin_isolation}.py
+      - name: Install public dependencies
+        run: |
+          set -euo pipefail
+          sudo -n apt-get update -qq
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx fonts-noto-core
+          nginx -V 2>&1 | grep -F -- --with-http_auth_request_module
+          python3 -m venv "$RUNNER_TEMP/origin-probe-env"
+          "$RUNNER_TEMP/origin-probe-env/bin/python" -m pip --disable-pip-version-check install 'playwright==1.51.0'
+          chrome="$(command -v google-chrome || command -v chromium)"
+          test -n "$chrome"
+          echo "CHROME_BIN=$chrome" >> "$GITHUB_ENV"
+      - name: Actual OS identity, Unix origin and Chromium download
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/origin-probe-env/bin/python" -B tests/fixtures/protected-browser-workload/origin_isolation.py "$RUNNER_TEMP/origin-evidence"
+      - name: Retain screenshots and bounded evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unix-origin-isolation
+          path: ${{ runner.temp }}/origin-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove owned browser environment
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/origin-probe-env"
