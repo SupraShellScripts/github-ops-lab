@@ -1,0 +1,53 @@
+name: Actual public OpenBao Agent credential delivery
+
+on:
+  push:
+    branches: [rdte/openbao-agent-delivery-20261130]
+    paths:
+      - 'tests/fixtures/openbao-cold-recovery/agent_delivery.py'
+      - '.github/workflows/openbao-agent-delivery-rdte.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openbao-agent-delivery-rdte
+  cancel-in-progress: false
+
+jobs:
+  agent-delivery:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/openbao-agent-delivery-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout public fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/openbao-cold-recovery
+      - name: Verify ordinary hosted environment and source
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          python3 -m py_compile tests/fixtures/openbao-cold-recovery/{probe,agent_delivery}.py
+      - name: Download pinned upstream release
+        run: |
+          set -euo pipefail
+          umask 077
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 120 --output "$RUNNER_TEMP/bao-release.tar.gz" https://github.com/openbao/openbao/releases/download/v2.7.3/openbao_2.7.3_linux_amd64.tar.gz
+          echo "131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd  $RUNNER_TEMP/bao-release.tar.gz" | sha256sum -c -
+      - name: Actual nondev TLS provider and credential-bearing child process
+        run: |
+          python3 -B tests/fixtures/openbao-cold-recovery/agent_delivery.py "$RUNNER_TEMP/bao-release.tar.gz" "$RUNNER_TEMP/agent-delivery.json"
+      - name: Retain finite result only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: agent-delivery
+          path: ${{ runner.temp }}/agent-delivery.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove owned download
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/bao-release.tar.gz"
