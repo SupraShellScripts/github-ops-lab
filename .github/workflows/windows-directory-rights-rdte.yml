@@ -1,0 +1,49 @@
+name: Native Windows directory rights (disposable hosted VM)
+
+on:
+  push:
+    branches: [rdte/windows-directory-rights-20261130]
+    paths:
+      - '.github/workflows/windows-directory-rights-rdte.yml'
+      - 'tests/fixtures/windows-directory-rights/probe.ps1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-directory-rights-rdte
+  cancel-in-progress: false
+
+jobs:
+  native-windows:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/windows-directory-rights-20261130'
+    runs-on: windows-2025
+    timeout-minutes: 7
+    steps:
+      - name: Checkout public synthetic fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/windows-directory-rights
+      - name: Verify Windows PowerShell syntax and hosted environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'not_disposable_hosted_runner' }
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tests/fixtures/windows-directory-rights/probe.ps1').Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'fixture_parser_failed' }
+          Write-Output ('Windows PowerShell ' + $PSVersionTable.PSVersion)
+      - name: Observe directory rights as an ordinary synthetic user
+        shell: powershell
+        run: |
+          & .\tests\fixtures\windows-directory-rights\probe.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain nonsecret native test receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-directory-rights
+          path: ${{ runner.temp }}/windows-directory-rights-report.json
+          if-no-files-found: warn
+          retention-days: 7
