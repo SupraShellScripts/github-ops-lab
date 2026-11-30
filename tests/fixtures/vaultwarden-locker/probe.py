@@ -182,7 +182,15 @@ def exercise(root, out, report):
                 # A transient toast is not the account-creation oracle. Require
                 # the actual authenticated vault and independently log in later.
                 try:
-                    expect(page.get_by_role("button",name="New item",exact=True)).to_be_visible(timeout=35000)
+                    add_later=page.get_by_text("Add it later",exact=True)
+                    new_item=page.get_by_role("button",name="New item",exact=True)
+                    new_menu=page.get_by_role("button",name="New",exact=True)
+                    expect(add_later.or_(new_item).or_(new_menu).first).to_be_visible(timeout=35000)
+                    if add_later.is_visible():
+                        screenshot(page,"owner-"+owner+"-extension-onboarding")
+                        add_later.click()
+                    expect(page).to_have_title(re.compile("Vaults.*Vaultwarden Web"),timeout=35000)
+                    expect(new_item.or_(new_menu).first).to_be_visible(timeout=35000)
                 except Exception:
                     report["signup_http"]=events[:20]
                     report["signup_error_categories"]=errors[:20]
@@ -211,13 +219,18 @@ def exercise(root, out, report):
                 page.get_by_role("textbox",name="Master password * (required)",exact=True).fill(password)
                 page.get_by_role("button",name="Log in",exact=True).click()
                 report["stage"]="login_"+owner+"_vault"
-                expect(page.get_by_role("button",name="New item",exact=True)).to_be_visible(timeout=35000)
+                expect(page).to_have_title(re.compile("Vaults.*Vaultwarden Web"),timeout=35000)
             def row(page,owner):
                 return page.get_by_role("row").filter(has_text=items[owner][0])
             def add(page,owner):
                 label,user,secret=items[owner]
                 report["stage"]="add_"+owner+"_open"
-                page.get_by_role("button",name="New item",exact=True).click()
+                new_item=page.get_by_role("button",name="New item",exact=True)
+                if new_item.is_visible():
+                    new_item.click()
+                else:
+                    page.get_by_role("button",name="New",exact=True).click()
+                    page.get_by_role("menuitem",name="Login",exact=True).click()
                 page.get_by_role("textbox",name="Item name * (required)",exact=True).fill(label)
                 page.get_by_role("textbox",name="Username",exact=True).fill(user)
                 page.get_by_role("textbox",name="Password",exact=True).fill(secret)
