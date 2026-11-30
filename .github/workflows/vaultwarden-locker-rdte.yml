@@ -1,0 +1,54 @@
+name: Actual public Vaultwarden personal locker qualification
+
+on:
+  push:
+    branches: [rdte/vaultwarden-locker-20261130]
+    paths:
+      - 'tests/fixtures/vaultwarden-locker/**'
+      - '.github/workflows/vaultwarden-locker-rdte.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vaultwarden-locker-rdte
+  cancel-in-progress: false
+
+jobs:
+  locker:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/vaultwarden-locker-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout public fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/vaultwarden-locker
+      - name: Admit disposable public runner and prepare browser
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          docker version --format '{{.Server.Version}}'
+          python3 -m py_compile tests/fixtures/vaultwarden-locker/probe.py
+          python3 -m venv "$RUNNER_TEMP/locker-env"
+          "$RUNNER_TEMP/locker-env/bin/python" -m pip --disable-pip-version-check install 'playwright==1.51.0'
+          chrome="$(command -v google-chrome || command -v chromium)"
+          test -n "$chrome"
+          echo "CHROME_BIN=$chrome" >> "$GITHUB_ENV"
+      - name: Actual upstream vault account and credential lifecycle
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/locker-env/bin/python" -B tests/fixtures/vaultwarden-locker/probe.py "$RUNNER_TEMP/locker-evidence"
+      - name: Retain only finite assertions and reviewed-surface screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vaultwarden-locker-evidence
+          path: ${{ runner.temp }}/locker-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove owned browser environment
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/locker-env"
