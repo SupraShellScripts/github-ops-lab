@@ -51,6 +51,7 @@ jobs:
           u,v=("tua"+suffix,"tub"+suffix)
           g,h=("tga"+suffix,"tgb"+suffix)
           owned_users,owned_groups=[],[]
+          owned_identity={}
           root=None
           daemon=None
           daemon_log=None
@@ -86,6 +87,7 @@ jobs:
                   must("useradd","-M","-d",str(home),"-s","/bin/sh","-g",group,name)
                   owned_users.append(name)
                   a=pwd.getpwnam(name)
+                  owned_identity[name]=(a.pw_uid,a.pw_gid)
                   os.chown(home,a.pw_uid,a.pw_gid)
                   must("chpasswd",data=(name+":"+secrets.token_urlsafe(32)+"\n").encode())
               a,b=pwd.getpwnam(u),pwd.getpwnam(v)
@@ -177,10 +179,41 @@ jobs:
                   log=daemon_log.read_bytes()[-65536:].lower()
                   report["server_failure_categories"]={"strict_modes":b"bad ownership or modes" in log,"account_locked":b"account is locked" in log,"pam":b"pam" in log,"key_refused":b"failed publickey" in log,"key_accepted":b"accepted publickey" in log}
               check("owned_daemon_retired",daemon is None or daemon.poll() is not None,"cleanup")
+              def user_processes(uid):
+                  count=0
+                  for p in pathlib.Path("/proc").iterdir():
+                      if not p.name.isdigit():
+                          continue
+                      try:
+                          for line in (p/"status").read_text().splitlines():
+                              if line.startswith("Uid:"):
+                                  if uid in [int(x) for x in line.split()[1:]]:
+                                      count+=1
+                                  break
+                      except (OSError,ValueError):
+                          pass
+                  return count
+              report["retirement_controls"]=[]
               for name in reversed(owned_users):
-                  cmd("userdel",name)
+                  if not exists(pwd.getpwnam,name):
+                      continue
+                  a=pwd.getpwnam(name)
+                  bound=owned_identity.get(name)==(a.pw_uid,a.pw_gid) and a.pw_uid!=0
+                  result={"identity_bound":bound}
+                  report["retirement_controls"].append(result)
+                  if not bound:
+                      continue
+                  result["initial_process_count"]=user_processes(a.pw_uid)
+                  result["terminate_user_exit"]=cmd("loginctl","terminate-user",str(a.pw_uid)).returncode
+                  end=time.monotonic()+10
+                  while time.monotonic()<end and user_processes(a.pw_uid):
+                      time.sleep(.2)
+                  result["remaining_process_count"]=user_processes(a.pw_uid)
+                  if not result["remaining_process_count"]:
+                      result["userdel_exit"]=cmd("userdel",name).returncode
               for name in reversed(owned_groups):
-                  cmd("groupdel",name)
+                  result=cmd("groupdel",name)
+                  report.setdefault("group_delete_exit",[]).append(result.returncode)
               if root is not None:
                   shutil.rmtree(root,ignore_errors=True)
               check("owned_users_absent",not any(exists(pwd.getpwnam,x) for x in owned_users),"cleanup")
