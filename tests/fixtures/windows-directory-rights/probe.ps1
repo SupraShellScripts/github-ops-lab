@@ -102,13 +102,17 @@ try {
     $password = ConvertTo-SecureString (([Convert]::ToBase64String($bytes)) + 'Aa1!') -AsPlainText -Force
     [Array]::Clear($bytes,0,$bytes.Length)
     $ownedAccount = $true
-    $account = New-LocalUser -Name $userName -Password $password -Description 'Disposable directory-rights compatibility fixture' -AccountNeverExpires
+    $stage = 'account_creation'
+    # New-LocalUser limits Description to 48 characters; use a short constant.
+    $account = New-LocalUser -Name $userName -Password $password -Description 'Disposable directory-rights test' -AccountNeverExpires
     $subject = $account.SID
     # Grant only membership in the standard built-in Users group for the owned account.
+    $stage = 'ordinary_group_membership'
     $usersGroup = Get-LocalGroup -SID 'S-1-5-32-545'
     if (-not (Get-LocalGroupMember -Group $usersGroup | Where-Object { $_.SID.Value -eq $subject.Value })) {
         Add-LocalGroupMember -Group $usersGroup -Member $account
     }
+    $stage = 'credential_construction'
     $credential = New-Object System.Management.Automation.PSCredential(('.\' + $userName),$password)
     $stage = 'ordinary_token'
     Require 'ordinary_subject_token' ((Invoke-Subject 'identity' '') -eq 0)
