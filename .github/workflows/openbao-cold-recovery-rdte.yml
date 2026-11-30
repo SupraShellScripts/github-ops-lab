@@ -1,0 +1,53 @@
+name: Native OpenBao nondev cold recovery qualification
+
+on:
+  push:
+    branches: [rdte/openbao-cold-recovery-20261130]
+    paths:
+      - '.github/workflows/openbao-cold-recovery-rdte.yml'
+      - 'tests/fixtures/openbao-cold-recovery/probe.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openbao-cold-recovery-rdte
+  cancel-in-progress: false
+
+jobs:
+  cold-recovery:
+    if: github.repository == 'SupraShellScripts/github-ops-lab' && github.ref == 'refs/heads/rdte/openbao-cold-recovery-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - name: Checkout public generic test
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/openbao-cold-recovery
+      - name: Source and ordinary runner preflight
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          python3 -m py_compile tests/fixtures/openbao-cold-recovery/probe.py
+      - name: Download and verify pinned official public release
+        run: |
+          set -euo pipefail
+          umask 077
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 120 --output "$RUNNER_TEMP/bao-release.tar.gz" https://github.com/openbao/openbao/releases/download/v2.7.3/openbao_2.7.3_linux_amd64.tar.gz
+          echo "131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd  $RUNNER_TEMP/bao-release.tar.gz" | sha256sum -c -
+      - name: Execute actual nondev TLS provider, stopped-store copy and restore
+        run: |
+          python3 -B tests/fixtures/openbao-cold-recovery/probe.py "$RUNNER_TEMP/bao-release.tar.gz" "$RUNNER_TEMP/openbao-cold-recovery.json"
+      - name: Retain sanitized result only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: openbao-cold-recovery
+          path: ${{ runner.temp }}/openbao-cold-recovery.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove public download
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/bao-release.tar.gz"
