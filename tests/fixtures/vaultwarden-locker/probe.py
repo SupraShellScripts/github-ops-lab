@@ -103,8 +103,8 @@ def exercise(root, out, report):
         docker("rm", name)
 
     accounts = {
-        "a": ("owner-a@example.test", "Synthetic Owner A", secrets.token_urlsafe(32)+"Aa1!"),
-        "b": ("owner-b@example.test", "Synthetic Owner B", secrets.token_urlsafe(32)+"Aa1!"),
+        "a": ("owner-a@example.com", "Synthetic Owner A", secrets.token_urlsafe(32)+"Aa1!"),
+        "b": ("owner-b@example.com", "Synthetic Owner B", secrets.token_urlsafe(32)+"Aa1!"),
     }
     items = {
         "a": ("Synthetic build service", "fixture-build-user", secrets.token_urlsafe(32)),
@@ -146,35 +146,55 @@ def exercise(root, out, report):
                     close.click(force=True)
             def signup(page,owner):
                 email,display,password=accounts[owner]
+                report["stage"]="signup_"+owner+"_open"
                 page.get_by_role("link",name="Create account").click()
                 page.get_by_label(re.compile("Email address")).fill(email)
                 page.get_by_label("Name",exact=True).fill(display)
+                report["stage"]="signup_"+owner+"_continue"
                 page.get_by_role("button",name="Continue",exact=True).click()
+                report["stage"]="signup_"+owner+"_password_fields"
                 page.get_by_role("textbox",name="Master password * (required)",exact=True).fill(password)
                 page.get_by_role("textbox",name=re.compile("Confirm master password")).fill(password)
+                report["stage"]="signup_"+owner+"_submit"
                 page.get_by_role("button",name="Create account",exact=True).click()
-                toast(page,"Your new account has been created")
-                expect(page).to_have_title("Vaults | Vaultwarden Web",timeout=30000)
+                # A transient toast is not the account-creation oracle. Require
+                # the actual authenticated vault and independently log in later.
+                try:
+                    expect(page.get_by_role("button",name="New item",exact=True)).to_be_visible(timeout=35000)
+                except Exception:
+                    report["signup_observation"]={"vault_title":bool(re.search("Vaults",page.title())),
+                        "login_heading":page.get_by_role("heading",name="Log in",exact=True).count()>0,
+                        "master_password_visible":page.get_by_role("textbox",name="Master password * (required)",exact=True).count()>0,
+                        "known_success_toast":page.locator("bit-toast").filter(has_text="Your new account has been created").count()>0,
+                        "known_invalid_email":page.get_by_text(re.compile("invalid email",re.I)).count()>0,
+                        "known_password_policy":page.get_by_text(re.compile("password must|password requirements",re.I)).count()>0}
+                    raise
+                report["stage"]="signup_"+owner+"_vault_visible"
             def login(page,owner):
                 email,_,password=accounts[owner]
+                report["stage"]="login_"+owner+"_start"
                 page.get_by_label(re.compile("Email address")).fill(email)
                 page.get_by_role("button",name="Continue",exact=True).click()
                 page.get_by_role("textbox",name="Master password * (required)",exact=True).fill(password)
                 page.get_by_role("button",name="Log in",exact=True).click()
-                expect(page).to_have_title("Vaults | Vaultwarden Web",timeout=30000)
+                report["stage"]="login_"+owner+"_vault"
+                expect(page.get_by_role("button",name="New item",exact=True)).to_be_visible(timeout=35000)
             def row(page,owner):
                 return page.get_by_role("row").filter(has_text=items[owner][0])
             def add(page,owner):
                 label,user,secret=items[owner]
+                report["stage"]="add_"+owner+"_open"
                 page.get_by_role("button",name="New item",exact=True).click()
                 page.get_by_role("textbox",name="Item name * (required)",exact=True).fill(label)
                 page.get_by_role("textbox",name="Username",exact=True).fill(user)
                 page.get_by_role("textbox",name="Password",exact=True).fill(secret)
+                report["stage"]="add_"+owner+"_save"
                 page.get_by_role("button",name="Save",exact=True).click()
                 toast(page,"Item added")
                 page.get_by_role("button",name="Close",exact=True).click()
                 expect(row(page,owner)).to_be_visible()
             def verify_item(page,owner,other,tag):
+                report["stage"]="verify_"+tag
                 label,user,secret=items[owner]
                 expect(row(page,owner)).to_be_visible()
                 expect(row(page,other)).to_have_count(0)
@@ -191,6 +211,7 @@ def exercise(root, out, report):
                 page.get_by_role("button",name="Close",exact=True).click()
 
             ca,pa=context()
+            screenshot(pa,"stock-login")
             signup(pa,"a");check("owner_a_native_vault_signup",True)
             add(pa,"a");check("owner_a_create_item",True)
             ca.close()
