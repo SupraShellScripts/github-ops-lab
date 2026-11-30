@@ -73,10 +73,11 @@ def main():
     def new_user(name):
         if not absent(name, pwd.getpwnam) or not absent(name, grp.getgrnam):
             raise Failure("synthetic_name_collision")
-        command(["useradd", "--no-create-home", "--user-group", "--shell",
-                 "/usr/sbin/nologin", name])
+        # Reserve only fresh, random fixture names; clean even partial create.
         users.append(name)
         groups.append(name)
+        command(["useradd", "--no-create-home", "--user-group", "--shell",
+                 "/usr/sbin/nologin", name])
 
     def password(name, value):
         command(["chpasswd"], (name+":"+value+"\n").encode())
@@ -92,8 +93,8 @@ def main():
         new_user(subject)
         new_user(broker)
         require("fresh_eligibility_group", absent(eligible, grp.getgrnam))
-        command(["groupadd", eligible])
         groups.append(eligible)
+        command(["groupadd", eligible])
         secret = secrets.token_urlsafe(32)
         replacement = secrets.token_urlsafe(32)
         wrong = secrets.token_urlsafe(32)
@@ -127,10 +128,13 @@ def main():
             # Only the disposable child namespace sees this read-only mapping.
             # Never bind or inspect a password database.
             def in_ns(args, data=None):
-                return command(["unshare","--mount","--propagation","private",
-                    "/bin/sh","-ec",
-                    'mount --bind "$1" /etc/nsswitch.conf; mount -o remount,bind,ro /etc/nsswitch.conf; shift; exec "$@"',
+                proc = command(["unshare","--mount","--propagation","private",
+                    "/bin/sh","-c",
+                    'mount --bind "$1" /etc/nsswitch.conf && mount -o remount,bind,ro /etc/nsswitch.conf || exit 125; shift; exec "$@"',
                     "rdte",str(nss),*args],data,allow_failure=True)
+                if proc.returncode not in (0,1,2):
+                    raise Failure("namespace_or_command_incomplete")
+                return proc
             inside = in_ns(["/bin/cat","/etc/nsswitch.conf"])
             require("files_only_namespace", inside.returncode == 0 and inside.stdout == nss.read_bytes())
             require("outer_nss_unmodified", nss_path.read_bytes() == initial_nss)
@@ -139,7 +143,10 @@ def main():
                     record.returncode == 0 and record.stdout.split(b":")[0] == subject.encode())
             def pam(operation, value=None):
                 data = None if value is None else (value+"\n").encode()
-                return in_ns(["pamtester",service,subject,operation], data).returncode == 0
+                proc = in_ns(["pamtester",service,subject,operation], data)
+                if proc.returncode not in (0,1):
+                    raise Failure("pamtester_incomplete")
+                return proc.returncode == 0
             def member():
                 p = in_ns(["id","-G",subject])
                 if p.returncode != 0:
@@ -179,7 +186,11 @@ def main():
                             st.st_uid == 0 and st.st_gid == bgid and stat.S_IMODE(st.st_mode) == 0o660)
                     listener.listen(2)
                     listener.settimeout(2)
-                    child = "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.close()"
+                    child = ("import socket,sys\n"
+                             "s=socket.socket(socket.AF_UNIX)\n"
+                             "try: s.connect(sys.argv[1])\n"
+                             "except PermissionError: sys.exit(77)\n"
+                             "finally: s.close()\n")
                     good = command(["/usr/bin/python3","-c",child,path],allow_failure=True,
                                    user=buid,group=bgid,extra_groups=[])
                     require("ordinary_broker_connects",good.returncode == 0)
@@ -189,7 +200,7 @@ def main():
                         require("kernel_peer_identity",pid>0 and peeruid==buid and peergid==bgid)
                     denied = command(["/usr/bin/python3","-c",child,path],allow_failure=True,
                                      user=uid,group=gid,extra_groups=[])
-                    require("unrelated_user_socket_refused",denied.returncode != 0)
+                    require("unrelated_user_socket_permission_denied",denied.returncode == 77)
                     listener.settimeout(0.2)
                     try:
                         unexpected,_ = listener.accept()
@@ -205,6 +216,10 @@ def main():
             require("deleted_local_account_absent",absent(subject,pwd.getpwnam))
             require("deleted_password_refused",not pam("authenticate",replacement))
             require("deleted_account_refused",not pam("acct_mgmt"))
+            # pamtester reports success/failure rather than a typed PAM errno.
+            # Positive controls and the scoped namespace preflight bound this
+            # observation; do not infer a precise PAM cause from exit code alone.
+            result["pam_negative_evidence"] = "pamtester_exit_status_observation"
             result["status"] = "PASS_NATIVE_PRIMITIVES_ONLY"
     except Exception as exc:
         result["first_failure_stage"] = stage
