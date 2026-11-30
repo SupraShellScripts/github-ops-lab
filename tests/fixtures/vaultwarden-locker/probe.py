@@ -189,7 +189,10 @@ def exercise(root, out, report):
                     if add_later.is_visible():
                         screenshot(page,"owner-"+owner+"-extension-onboarding")
                         add_later.click()
-                    expect(page).to_have_title(re.compile("Vaults.*Vaultwarden Web"),timeout=35000)
+                        skip=page.get_by_role("button",name="Skip to web app",exact=True)
+                        expect(skip).to_be_visible(timeout=10000)
+                        screenshot(page,"owner-"+owner+"-extension-confirmation")
+                        skip.click()
                     expect(new_item.or_(new_menu).first).to_be_visible(timeout=35000)
                 except Exception:
                     report["signup_http"]=events[:20]
