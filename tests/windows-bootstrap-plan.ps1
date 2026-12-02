@@ -12,14 +12,19 @@ $known=@('PASS','FAIL','ERROR','PRESENT','OBSERVED','NOT_FOUND','NOT_TESTED','UN
 $rows=@($census.results)
 if($rows.Count -lt 1 -or $rows.Count -gt 256){throw 'Invalid result count'}
 $seen=@{};$cases=@()
+$approvedProbes=@('Local.scratch','Local.binary_roundtrip','Local.binary_bounded_read','Local.sha256','Local.utf8_roundtrip','Local.json_roundtrip','Local.xml_parse','Local.rename_and_append','Local.managed_random_read','Local.zip_roundtrip','Local.cleanup','ESE.scratch','ESE.compile','ESE.native','ESE.functional','ESE.file_cleanup','ESE.reopen_table','ESE.engine_cleanup','PST.header_read','PST.header_parse','PST.encoding','PST.root_NBT','PST.root_BBT','PST.root_read','GenAI.mil.https')
 foreach($r in $rows){
  if($r.name -isnot [string] -or $r.name -notmatch '^[A-Za-z][A-Za-z0-9._-]{0,80}$' -or $known -cnotcontains $r.status){throw 'Invalid census row'}
- if($seen.ContainsKey($r.name)){throw 'Duplicate probe name'}
- $seen[$r.name]=$true
  if($r.status -in @('FAIL','ERROR')){
+  if($seen.ContainsKey($r.name)){throw 'Duplicate failed probe name'}
+  $seen[$r.name]=$true
   # No exception detail, host configuration, local path, identity or source data leaves this planner.
   # Unknown operational errors require review. No retry or model-selected alternative execution.
-  $cases+= [pscustomobject]@{evidence_id=('CASE-'+($cases.Count+1));probe=$r.name;observation=$r.status;allowed_actions=@('REVIEW_IMPLEMENTATION','STOP_UNSUPPORTED','STOP_POLICY')}
+  $probe='UNRECOGNIZED_PROBE';if($approvedProbes -ccontains $r.name){$probe=$r.name}
+  $category='Unclassified';if($r.detail -match '^Error category: (PermissionDenied|SecurityError|InvalidData|InvalidOperation|ResourceUnavailable|ObjectNotFound|NotImplemented|NotSpecified|ReadError|WriteError|OperationTimeout)(;|$)'){$category=$Matches[1]}
+  $actions=@('REVIEW_IMPLEMENTATION','STOP_UNSUPPORTED','STOP_POLICY')
+  if($category -in @('PermissionDenied','SecurityError') -or $probe -eq 'UNRECOGNIZED_PROBE'){$actions=@('STOP_POLICY')}
+  $cases+= [pscustomobject]@{evidence_id=('CASE-'+($cases.Count+1));probe=$probe;observation=$r.status;category=$category;allowed_actions=$actions}
  }
 }
 $decision=$null
