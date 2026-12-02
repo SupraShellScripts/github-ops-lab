@@ -1,0 +1,81 @@
+name: Structured evidence report qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/evidence-report-qualification.yml'
+      - 'scripts/evidence/**'
+      - 'tests/cited-evidence-report.tests.ps1'
+      - 'tests/live-evidence-selection.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: evidence-report-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  report:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: ./tests/cited-evidence-report.tests.ps1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: synthetic-evidence-report-${{ matrix.shell }}
+          path: ${{ runner.temp }}/report-artifact
+          if-no-files-found: error
+          retention-days: 7
+  actual-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Prove exact fixture and selection contract before inference
+        shell: pwsh
+        run: ./tests/live-evidence-selection.ps1 -Preflight
+      - name: Materialize public CPU inference engine and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/engine"
+          cd "$RUNNER_TEMP/engine"
+          asset=llama-b12758-bin-ubuntu-x64.tar.gz
+          curl --fail --location --retry 2 --max-time 120 -o "$asset" "https://github.com/ggml-org/llama.cpp/releases/download/b12758/$asset"
+          echo "2faec1da6d0d70fe70b92ee3dbc39b3072f523f3635bbd6060492444d1d94e65  $asset" | sha256sum -c -
+          tar xzf "$asset"
+          curl --fail --location --retry 2 --max-time 300 -o model.gguf https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf
+          echo '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e  model.gguf' | sha256sum -c -
+      - name: Run real inference and verify repair loop
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/engine"
+          server=$(find "$root" -type f -name llama-server -print -quit)
+          test -n "$server"
+          export LD_LIBRARY_PATH="$(dirname "$server"):${LD_LIBRARY_PATH:-}"
+          "$server" -m "$root/model.gguf" --host 127.0.0.1 --port 18089 --alias qwen2.5-local -c 2048 -t 4 > "$RUNNER_TEMP/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18089/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          if ! curl -fsS http://127.0.0.1:18089/health; then tail -60 "$RUNNER_TEMP/server.log"; exit 1; fi
+          pwsh -NoProfile -File ./tests/live-evidence-selection.ps1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: synthetic-model-evidence-report
+          path: ${{ runner.temp }}/live-report-artifact
+          if-no-files-found: error
+          retention-days: 7
