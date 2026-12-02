@@ -20,15 +20,27 @@ function Ask([string]$id,[string]$failure,[string[]]$allowed,[string]$mock){
   $model='openrouter/free';$uri='https://openrouter.ai/api/v1/chat/completions'
   $headers.Authorization='Bearer '+$env:OPENROUTER_API_KEY
  }
- $schema=@{type='object';properties=@{evidence_id=@{type='string';enum=@($id)};action=@{type='string';enum=$allowed};rationale=@{type='string'}};required=@('evidence_id','action','rationale');additionalProperties=$false}
- $body=@{model=$model;stream=$false;temperature=0;max_tokens=300;messages=@(
+ $schema=@{type='object';properties=@{evidence_id=@{type='string';enum=@($id)};action=@{type='string';enum=$allowed};rationale=@{type='string';minLength=1;maxLength=120}};required=@('evidence_id','action','rationale');additionalProperties=$false}
+ $body=@{model=$model;stream=$false;temperature=0;max_tokens=512;messages=@(
  @{role='system';content='You diagnose synthetic software errors. Output only the requested JSON. No commands, policy changes, security bypass, downloads, or code execution. Choose only a listed action.'},
- @{role='user';content="Evidence ID: $id. Synthetic observation: $failure. Allowed actions: $($allowed -join ', '). Return evidence_id, action, rationale. Select the most appropriate action."}
+ @{role='user';content="Evidence ID: $id. Synthetic observation: $failure. Allowed actions: $($allowed -join ', '). Return evidence_id, action, rationale (at most twelve words). Select the most appropriate action."}
  );response_format=@{type='json_schema';json_schema=@{name='diagnostic';strict=$true;schema=$schema}}}
- $r=Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -ContentType 'application/json' -Body (ConvertTo-Json $body -Depth 12 -Compress) -TimeoutSec 90 -MaximumRedirection 0
- if(-not $r.choices[0].message.content){throw 'Empty model reply'}
- Write-Host "Provider returned model: $($r.model)"
- return [string]$r.choices[0].message.content
+ for($attempt=1;$attempt -le 2;$attempt++){
+  # Transport or authentication errors are terminal; retry only malformed model output.
+  $r=Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -ContentType 'application/json' -Body (ConvertTo-Json $body -Depth 12 -Compress) -TimeoutSec 90 -MaximumRedirection 0
+  Write-Host "Provider returned model: $($r.model); attempt $attempt"
+  try{
+   if(-not $r.choices[0].message.content -or $r.choices[0].finish_reason -eq 'length'){throw 'Empty or truncated model reply'}
+   $raw=[string]$r.choices[0].message.content
+   $null=ReadDecision $raw $id $allowed
+   return $raw
+  }catch{
+   if($attempt -ge 2){throw 'Model response invalid after bounded repair'}
+   Write-Host 'Model response invalid; one bounded repair request'
+   $body.messages+=@{role='user';content='Return one complete short JSON object only. Do not include any other text.'}
+  }
+ }
+ throw 'No qualified decision'
 }
 # Case A: known synthetic schema bug. Reasoner proposes a bounded prewritten repair.
 $id='SYN-001';$allowed=@('REPAIR_SCHEMA','STOP_POLICY','STOP_UNSUPPORTED')
