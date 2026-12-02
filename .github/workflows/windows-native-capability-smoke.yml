@@ -1,0 +1,24 @@
+name: Windows native capability smoke
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-native-capability-smoke.yml'
+      - 'tests/windows-native-capability-smoke.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native smoke
+        run: ./tests/windows-native-capability-smoke.ps1
