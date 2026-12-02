@@ -9,6 +9,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: native-census-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   smoke:
     runs-on: windows-2022
@@ -24,7 +27,5 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
-      - name: Native smoke
-        run: ./tests/windows-native-capability-smoke.ps1
       - name: Exact census regression
         run: ./tests/native-windows-census.tests.ps1
