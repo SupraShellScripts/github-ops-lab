@@ -41,6 +41,9 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
+      - name: Prove exact fixture and selection contract before inference
+        shell: pwsh
+        run: ./tests/live-evidence-selection.ps1 -Preflight
       - name: Materialize public CPU inference engine and model
         shell: bash
         run: |
