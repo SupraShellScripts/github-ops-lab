@@ -24,7 +24,7 @@ param(
 $results = @()
 function New-Result {
     param([string]$Name, [string]$Status, [string]$Detail)
-    [pscustomobject]@{ name = $Name; status = $Status; detail = $Detail }
+    @{ name = $Name; status = $Status; detail = $Detail }
 }
 function Invoke-CensusTest {
     param([string]$Name, [scriptblock]$Test)
@@ -151,7 +151,7 @@ if ($LocalTests) {
                 ((Get-Content -LiteralPath $txt -Raw -Encoding UTF8 -ErrorAction Stop) -ceq $sample)
             }
             $results += Invoke-CensusTest 'Local.json_roundtrip' {
-                $inputObject = [pscustomobject]@{ id = 'SYN-001'; count = 2; items = @('a','b') }
+                $inputObject = @{ id = 'SYN-001'; count = 2; items = @('a','b') }
                 $json = ConvertTo-Json -InputObject $inputObject -Depth 4 -ErrorAction Stop
                 $obj = ConvertFrom-Json -InputObject $json -ErrorAction Stop
                 ($obj.id -eq 'SYN-001' -and $obj.count -eq 2 -and ($obj.items -join ',') -eq 'a,b')
@@ -424,7 +424,7 @@ if ($HttpsEndpoint) {
 } else { $results += New-Result 'Network.https' 'NOT_TESTED' 'Requires explicit HttpsEndpoint.' }
 $results += New-Result 'Network.reasoning_api' 'NOT_TESTED' 'No authenticated inference, endpoint discovery or credential access.'
 
-$report = [pscustomobject]@{
+$report = @{
     schema = 'native.windows-census.v1'
     script_version = '0.4.0'
     mode = $(if ($LocalTests -or $PstPath -or $HttpsEndpoint -or $EseTest) { 'selected-functional' } else { 'passive' })
