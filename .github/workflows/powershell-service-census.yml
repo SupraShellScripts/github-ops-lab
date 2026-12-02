@@ -1,0 +1,26 @@
+name: PowerShell service census qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/powershell-service-census.yml'
+      - 'scripts/census/GitLab-Service-Census.ps1'
+      - 'tests/gitlab-service-census.tests.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  census:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: ./tests/gitlab-service-census.tests.ps1
