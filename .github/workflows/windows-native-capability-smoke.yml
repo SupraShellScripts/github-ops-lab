@@ -4,6 +4,8 @@ on:
     paths:
       - '.github/workflows/windows-native-capability-smoke.yml'
       - 'tests/windows-native-capability-smoke.ps1'
+      - 'scripts/census/Native-Windows-Census.ps1'
+      - 'tests/native-windows-census.tests.ps1'
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,3 +26,5 @@ jobs:
           persist-credentials: false
       - name: Native smoke
         run: ./tests/windows-native-capability-smoke.ps1
+      - name: Exact census regression
+        run: ./tests/native-windows-census.tests.ps1
