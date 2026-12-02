@@ -5,6 +5,7 @@ $ErrorActionPreference='Stop'
 Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-dle/PSGitLiteDle.psm1') -Force
 Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-native/PSGitLiteCore.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'PSGitLiteWirePack.psm1') -Force
+Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-dle/PSGitLiteRecoveryV2.psm1')
 $script:Ascii=[Text.Encoding]::ASCII
 $script:Utf8=[Text.UTF8Encoding]::new($false,$true)
 $script:Zero='0'*40
@@ -81,7 +82,7 @@ function Advertisement([uri]$uri,[string]$service,[pscredential]$credential,[swi
  $bytes=Request $uri $service 'GET' $null $credential -SyntheticLoopback:$SyntheticLoopback
  [int]$p=0;$h=ReadPkt $bytes ([ref]$p)
  if($h.flush -or $h.text.TrimEnd([char]10) -cne ('# service=git-'+$service)){throw 'REMOTE_SERVICE_ADVERTISEMENT'}
- if(!(ReadPkt $bytes ([ref]$p)).flush){throw 'REMOTE_SERVICE_FLUSH'}
+ $flush=ReadPkt $bytes ([ref]$p);if(!$flush.flush){throw 'REMOTE_SERVICE_FLUSH'}
  $refs=New-Object Collections.ArrayList;$caps=@();$first=$true;$seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
  while($true){
   $r=ReadPkt $bytes ([ref]$p);if($r.flush){break}
@@ -114,6 +115,8 @@ function Objects([string]$root,[string]$workset){
  if(!$snap.Head -or $snap.LockPresent){throw 'REMOTE_LOCAL_DLE_NOT_READY'}
  $history=@(Get-GitLiteDleHistory -RepositoryPath $root -WorksetId $workset -MaxCount 128)
  if(!$history.Count -or $history[0].Head -cne $snap.Head -or $history[-1].Parent){throw 'REMOTE_HISTORY_BOUND'}
+ $chronological=@($history);[array]::Reverse($chronological)
+ $decision=Get-PSGitLiteRecoveryDecision -Events @($chronological|ForEach-Object {$_.Event})
  $set=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
  $list=New-Object Collections.ArrayList
  foreach($h in $history){
@@ -137,7 +140,7 @@ function Objects([string]$root,[string]$workset){
  }
  $check=Get-GitLiteDleSnapshot -RepositoryPath $root -WorksetId $workset
  if($check.Head -cne $snap.Head -or $check.LockPresent){throw 'REMOTE_LOCAL_CHANGED'}
- return @{head=$snap.Head;history=@($history.Head);object_ids=@($list.ToArray())}
+ return @{head=$snap.Head;history=@($history.Head);object_ids=@($list.ToArray());recovery=$decision.Verdict}
 }
 function Publish-GitLiteDleRemote {
  [CmdletBinding()]param(
@@ -195,6 +198,6 @@ function Restore-GitLiteDleRemote {
   $after=Get-GitLiteRemoteHead -RemoteUri $RemoteUri -WorksetId $WorksetId -AuthorizedRead -Credential $Credential -SyntheticLoopback:$SyntheticLoopback
   if($after.head -cne $ExpectedRemoteHead){throw 'REMOTE_FETCH_STALE_RECONCILE'}
  }catch{if([IO.File]::Exists($localRef)){[IO.File]::Delete($localRef)};throw}
- return @{status='RESTORED_VERIFIED_HISTORY';head=$ExpectedRemoteHead;ref=$ref;commits=$local.history.Count;objects=$local.object_ids.Count;automatic_execution=$false}
+ return @{status='RESTORED_VERIFIED_HISTORY';head=$ExpectedRemoteHead;ref=$ref;commits=$local.history.Count;objects=$local.object_ids.Count;recovery=$local.recovery;automatic_execution=$false}
 }
 Export-ModuleMember -Function Get-GitLiteRemoteHead,Publish-GitLiteDleRemote,Restore-GitLiteDleRemote
