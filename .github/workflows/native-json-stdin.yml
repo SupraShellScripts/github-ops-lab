@@ -1,0 +1,126 @@
+name: Native UTF-8 JSON stdin qualification
+on:
+  push:
+    branches: [experiment/native-json-stdin-20261202]
+    paths: [.github/workflows/native-json-stdin.yml]
+permissions: {}
+jobs:
+  native:
+    name: Native stream (${{ matrix.os }} / ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os: linux
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+          - runner: windows-2025
+            os: windows
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: ${{ runner.temp }}
+    env:
+      GO111MODULE: "off"
+      GOTOOLCHAIN: local
+      GOPROXY: "off"
+      EXPECTED_OS: ${{ matrix.os }}
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Build and verify independent synthetic stdin receiver
+        shell: bash
+        run: |
+          set -eu
+          go version
+          test "$(go env GOOS)" = "$EXPECTED_OS"
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          python - <<'PY'
+          import re, subprocess
+          version = subprocess.check_output(["go","version"], text=True).strip()
+          m = re.search(r"\bgo1\.(\d+)", version)
+          if not m or int(m.group(1)) < 25:
+              raise SystemExit("stock_go_1_25_or_later_unavailable")
+          PY
+          cat > probe.go <<'GO'
+          package main
+          import ("encoding/json"; "fmt"; "io"; "os"; "reflect"; "unicode/utf8")
+          func main() {
+            data, err := io.ReadAll(io.LimitReader(os.Stdin, 1025))
+            var value []string
+            want := []string{"en", "M\u00fcnchen", "\u0e20\u0e32\u0e29\u0e32\u0e44\u0e17\u0e22"}
+            if err != nil || len(data) > 1024 || !utf8.Valid(data) || json.Unmarshal(data, &value) != nil || !reflect.DeepEqual(value, want) {
+              fmt.Println("{\"result\":\"REJECT\"}")
+              os.Exit(3)
+            }
+            fmt.Println("{\"result\":\"MATCH\"}")
+          }
+          GO
+          go vet probe.go
+          go build -trimpath -o probe.exe probe.go
+          python - <<'PY'
+          import json, pathlib, subprocess
+          positive = json.dumps(["en", "M\u00fcnchen", "\u0e20\u0e32\u0e29\u0e32\u0e44\u0e17\u0e22"], ensure_ascii=False).encode("utf-8")
+          pathlib.Path("fixture.json").write_bytes(positive)
+          exe = str(pathlib.Path("probe.exe").resolve())
+          cases = [
+              ("valid_utf8", positive, 0), ("repeat", positive, 0),
+              ("crlf", positive+b"\r\n", 0), ("invalid_utf8", b"\xff", 3),
+              ("bad_json", b"[", 3), ("trailing_value", positive+b" []", 3),
+              ("oversized", positive+b" "*1024, 3), ("wrong_value", b'["en","wrong","wrong"]', 3),
+              ("empty", b"", 3), ("bom", b"\xef\xbb\xbf"+positive, 3)]
+          for name, data, expected in cases:
+              p = subprocess.run([exe], input=data, capture_output=True, timeout=15)
+              expected_output = b'{"result":"MATCH"}' if expected==0 else b'{"result":"REJECT"}'
+              if p.returncode != expected or p.stdout.strip() != expected_output or p.stderr:
+                  raise SystemExit("assertion_failed:"+name)
+              print("PASS "+name, flush=True)
+          print("FIXTURE_NATIVE_CASES=10/10",flush=True)
+          PY
+      - name: Native Linux file redirection
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -eu
+          ./probe.exe < fixture.json
+          printf 'PASS native_file_redirection\n'
+      - name: Native Windows PowerShell 5.1 pipeline
+        if: matrix.os == 'windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 unavailable'
+          }
+          Write-Host ('PowerShell version: ' + $PSVersionTable.PSVersion)
+          $previous = $OutputEncoding
+          try {
+            $OutputEncoding = [System.Text.Encoding]::ASCII
+            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath .\fixture.json | & .\probe.exe
+            if ($LASTEXITCODE -ne 3 -or $result -ne '{"result":"REJECT"}') { throw 'ASCII negative control failed' }
+            Write-Host 'PASS forced_ASCII_negative'
+            $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath .\fixture.json | & .\probe.exe
+            if ($LASTEXITCODE -ne 0 -or $result -ne '{"result":"MATCH"}') { throw 'UTF8 pipeline failed' }
+            Write-Host 'PASS explicit_UTF8_pipeline'
+            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath .\fixture.json | & .\probe.exe
+            if ($LASTEXITCODE -ne 0 -or $result -ne '{"result":"MATCH"}') { throw 'UTF8 repeat failed' }
+            Write-Host 'PASS explicit_UTF8_repeat'
+          } finally {
+            $OutputEncoding = $previous
+          }
+          Write-Host 'FIXTURE_POWERSHELL_CASES=3/3'
+          exit 0
+      - name: Remove only owned temporary files
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- probe.go probe.exe fixture.json
+          test ! -e probe.go
+          test ! -e probe.exe
+          test ! -e fixture.json
+          echo FIXTURE_CLEANUP=PASS
