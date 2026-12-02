@@ -1,5 +1,11 @@
 name: PSGitLite smart HTTP DLE qualification
 on:
+  push:
+    branches:
+      - qual/psgitlite-smart-http-dle
+    paths:
+      - '.github/workflows/psgitlite-smart-http-dle.yml'
+      - 'tests/psgitlite-remote/**'
   pull_request:
     paths:
       - '.github/workflows/psgitlite-smart-http-dle.yml'
