@@ -22,9 +22,6 @@ jobs:
             arch: amd64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 8
-    defaults:
-      run:
-        working-directory: ${{ runner.temp }}
     env:
       GO111MODULE: "off"
       GOTOOLCHAIN: local
@@ -34,6 +31,7 @@ jobs:
     steps:
       - name: Build and verify independent synthetic stdin receiver
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
           set -eu
           go version
@@ -84,6 +82,7 @@ jobs:
       - name: Native Linux file redirection
         if: matrix.os == 'linux'
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
           set -eu
           ./probe.exe < fixture.json
@@ -91,6 +90,7 @@ jobs:
       - name: Native Windows PowerShell 5.1 pipeline
         if: matrix.os == 'windows'
         shell: powershell
+        working-directory: ${{ runner.temp }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
@@ -118,6 +118,7 @@ jobs:
       - name: Remove only owned temporary files
         if: always()
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
           rm -f -- probe.go probe.exe fixture.json
           test ! -e probe.go
