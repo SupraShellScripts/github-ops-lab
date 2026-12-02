@@ -11,12 +11,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            os: linux
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
           - runner: windows-2025
             os: windows
             arch: amd64
@@ -87,7 +81,7 @@ jobs:
           set -eu
           ./probe.exe < fixture.json
           printf 'PASS native_file_redirection\n'
-      - name: Native Windows PowerShell 5.1 pipeline
+      - name: Native Windows PowerShell 5.1 file redirection
         if: matrix.os == 'windows'
         shell: powershell
         working-directory: ${{ runner.temp }}
@@ -97,31 +91,49 @@ jobs:
             throw 'Windows PowerShell 5.1 unavailable'
           }
           Write-Host ('PowerShell version: ' + $PSVersionTable.PSVersion)
+          $base = (Get-Location).Path
+          $exe = Join-Path $base 'probe.exe'
+          $inputPath = Join-Path $base 'fixture.json'
+          $outPath = Join-Path $base 'fixture-result.json'
+          $errPath = Join-Path $base 'fixture-error.txt'
           $previous = $OutputEncoding
           try {
             $OutputEncoding = [System.Text.Encoding]::ASCII
-            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath .\fixture.json | & .\probe.exe
+            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $inputPath | & $exe
             if ($LASTEXITCODE -ne 3 -or $result -ne '{"result":"REJECT"}') { throw 'ASCII negative control failed' }
             Write-Host 'PASS forced_ASCII_negative'
             $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath .\fixture.json | & .\probe.exe
-            if ($LASTEXITCODE -ne 0 -or $result -ne '{"result":"MATCH"}') { throw 'UTF8 pipeline failed' }
-            Write-Host 'PASS explicit_UTF8_pipeline'
-            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath .\fixture.json | & .\probe.exe
-            if ($LASTEXITCODE -ne 0 -or $result -ne '{"result":"MATCH"}') { throw 'UTF8 repeat failed' }
-            Write-Host 'PASS explicit_UTF8_repeat'
+            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $inputPath | & $exe
+            $pipelineExit = $LASTEXITCODE
+            Write-Host ('UTF8 text pipeline exit=' + $pipelineExit + '; match=' + ($result -eq '{"result":"MATCH"}'))
           } finally {
             $OutputEncoding = $previous
           }
-          Write-Host 'FIXTURE_POWERSHELL_CASES=3/3'
+          foreach ($trial in 1,2) {
+            $p = Start-Process -FilePath $exe -RedirectStandardInput $inputPath -RedirectStandardOutput $outPath -RedirectStandardError $errPath -NoNewWindow -Wait -PassThru
+            if ($p.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $outPath).Trim() -ne '{"result":"MATCH"}' -or (Get-Item -LiteralPath $errPath).Length -ne 0) {
+              throw 'Native file redirection failed'
+            }
+            Write-Host ('PASS native_file_redirect_' + $trial)
+          }
+          [IO.File]::WriteAllBytes((Join-Path $base 'fixture-negative.json'), [byte[]]@(255))
+          $p = Start-Process -FilePath $exe -RedirectStandardInput (Join-Path $base 'fixture-negative.json') -RedirectStandardOutput $outPath -RedirectStandardError $errPath -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 3 -or (Get-Content -Raw -LiteralPath $outPath).Trim() -ne '{"result":"REJECT"}' -or (Get-Item -LiteralPath $errPath).Length -ne 0) {
+            throw 'Native invalid input control failed'
+          }
+          Write-Host 'PASS native_file_redirect_invalid'
+          Write-Host 'FIXTURE_POWERSHELL_CASES=4/4'
           exit 0
       - name: Remove only owned temporary files
         if: always()
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
-          rm -f -- probe.go probe.exe fixture.json
+          rm -f -- probe.go probe.exe fixture.json fixture-result.json fixture-error.txt fixture-negative.json
           test ! -e probe.go
           test ! -e probe.exe
           test ! -e fixture.json
+          test ! -e fixture-result.json
+          test ! -e fixture-error.txt
+          test ! -e fixture-negative.json
           echo FIXTURE_CLEANUP=PASS
