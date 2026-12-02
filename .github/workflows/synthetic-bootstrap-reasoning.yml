@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/synthetic-bootstrap-reasoning.yml'
       - 'tests/windows-bootstrap-reasoning.ps1'
+      - 'tests/windows-bootstrap-plan*.ps1'
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./tests/windows-bootstrap-reasoning.ps1 -Provider Mock
+      - run: ./tests/windows-bootstrap-plan.tests.ps1
   actual-model:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
