@@ -30,6 +30,7 @@ try{
  for($attempt=1;$attempt -le 2;$attempt++){
   $r=Invoke-RestMethod -Uri 'http://127.0.0.1:18089/v1/chat/completions' -Method Post -ContentType 'application/json' -Body (ConvertTo-Json $body -Depth 12 -Compress) -TimeoutSec 90 -MaximumRedirection 0
   Write-Host "Model $($r.model), attempt $attempt"
+  $raw=''
   try{
    $raw=[string]$r.choices[0].message.content
    if($raw.Length -lt 1 -or $raw.Length -gt 4096 -or $r.choices[0].finish_reason -eq 'length'){throw 'Invalid response size or truncation'}
@@ -41,6 +42,9 @@ try{
    $report=$candidate
    break
   }catch{
+   # This harness contains only authored synthetic data. Never copy this raw-output logging to production.
+   $diag=@{attempt=$attempt;finish_reason=[string]$r.choices[0].finish_reason;error=$_.Exception.Message;response=$raw.Substring(0,[Math]::Min(4096,$raw.Length))}
+   Write-Host ('SYNTHETIC_REJECT '+(ConvertTo-Json $diag -Compress -Depth 4))
    if($attempt -ge 2){throw 'Model selection rejected after bounded correction'}
    Write-Host 'Rejected invalid or incorrect selection; one bounded clarification.'
    $body.messages+=@{role='user';content='Check each row: include all and only Alex / Completed. Return a complete short JSON object with exactly those IDs.'}
