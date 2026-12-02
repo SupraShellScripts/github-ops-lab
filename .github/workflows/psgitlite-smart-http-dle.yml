@@ -1,0 +1,78 @@
+name: PSGitLite smart HTTP DLE qualification
+on:
+  push:
+    branches:
+      - qual/psgitlite-smart-http-dle
+    paths:
+      - '.github/workflows/psgitlite-smart-http-dle.yml'
+      - 'tests/psgitlite-remote/**'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/psgitlite-smart-http-dle.yml'
+      - 'tests/psgitlite-remote/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows51:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Native Git server and PowerShell DLE client
+        shell: powershell
+        run: ./tests/psgitlite-remote/Test-RemoteDle.ps1
+  windows7:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Native Git server and PowerShell DLE client
+        shell: pwsh
+        run: ./tests/psgitlite-remote/Test-RemoteDle.ps1
+  linux7:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Native Git server and PowerShell DLE client
+        shell: pwsh
+        run: ./tests/psgitlite-remote/Test-RemoteDle.ps1
+  live-github:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Live read-only public advertisement
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Import-Module ./tests/psgitlite-remote/PSGitLiteRemote.psm1 -Force
+          $r=Get-GitLiteRemoteHead -RemoteUri 'https://github.com/SupraShellScripts/github-ops-lab.git' -WorksetId synthetic-no-write -AuthorizedRead
+          if($r.reference_count -lt 1 -or $r.protocol -cne 'smart-http-v0-sha1' -or $r.write_authority){throw 'Live advertisement not qualified'}
+          Write-Host ('LIVE_READ_ONLY github refs='+$r.reference_count+' protocol='+$r.protocol)
+  live-gitlab:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Live read-only public advertisement
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Import-Module ./tests/psgitlite-remote/PSGitLiteRemote.psm1 -Force
+          $r=Get-GitLiteRemoteHead -RemoteUri 'https://gitlab.com/gitlab-org/gitlab-test.git' -WorksetId synthetic-no-write -AuthorizedRead
+          if($r.reference_count -lt 1 -or $r.protocol -cne 'smart-http-v0-sha1' -or $r.write_authority){throw 'Live advertisement not qualified'}
+          Write-Host ('LIVE_READ_ONLY gitlab refs='+$r.reference_count+' protocol='+$r.protocol)
