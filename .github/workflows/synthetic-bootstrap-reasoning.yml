@@ -1,0 +1,68 @@
+name: Synthetic bootstrap reasoning
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/synthetic-bootstrap-reasoning.yml'
+      - 'tests/windows-bootstrap-reasoning.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./tests/windows-bootstrap-reasoning.ps1 -Provider Mock
+  actual-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Materialize public CPU inference engine and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/engine"
+          cd "$RUNNER_TEMP/engine"
+          python - <<'PY'
+          import json, urllib.request, hashlib
+          from pathlib import Path
+          release = json.load(urllib.request.urlopen('https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/b12758', timeout=30))
+          assets = [a for a in release['assets'] if a['name'].endswith(('bin-ubuntu-x64.tar.gz','bin-ubuntu-x64.zip'))]
+          assert len(assets)==1, [a['name'] for a in release['assets']]
+          a=assets[0]; assert a['digest'].startswith('sha256:')
+          urllib.request.urlretrieve(a['browser_download_url'],a['name'])
+          with open(a['name'],'rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+          assert 'sha256:'+digest==a['digest']
+          print('Engine verified:',a['name'],digest)
+          Path('asset-name').write_text(a['name'])
+          PY
+          asset=$(cat asset-name)
+          case "$asset" in *.zip) unzip -q "$asset";; *.tar.gz) tar xzf "$asset";; *) exit 1;; esac
+          curl --fail --location --retry 2 --max-time 300 -o model.gguf https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf
+          echo '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e  model.gguf' | sha256sum -c -
+      - name: Run real inference and verify repair loop
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/engine"
+          server=$(find "$root" -type f -name llama-server -print -quit)
+          test -n "$server"
+          export LD_LIBRARY_PATH="$(dirname "$server"):${LD_LIBRARY_PATH:-}"
+          "$server" -m "$root/model.gguf" --host 127.0.0.1 --port 18089 --alias qwen2.5-local -c 2048 -t 4 > "$RUNNER_TEMP/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18089/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          if ! curl -fsS http://127.0.0.1:18089/health; then tail -60 "$RUNNER_TEMP/server.log"; exit 1; fi
+          pwsh -NoProfile -File ./tests/windows-bootstrap-reasoning.ps1 -Provider Local
