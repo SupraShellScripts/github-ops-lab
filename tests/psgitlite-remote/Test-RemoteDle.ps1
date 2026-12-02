@@ -15,6 +15,7 @@ function Reject([scriptblock]$action,[string]$expected,[string]$name){
  Check ($actual -match [regex]::Escape($expected)) $name
 }
 function Oracle([string[]]$GitArguments){
+ $ErrorActionPreference='Continue'
  $out=@(& git @GitArguments 2>&1)
  if($LASTEXITCODE -ne 0){throw ('Native Git oracle failed: '+($out -join ' '))}
  return $out
@@ -31,7 +32,7 @@ try{
  }
  $portFile=Join-Path $root 'port.txt'
  $fixture=Join-Path $PSScriptRoot 'fixture-http-backend.py'
- $python=(Get-Command python -CommandType Application).Source
+ $python=(Get-Command python -CommandType Application|Select-Object -First 1).Source
  $process=Start-Process -FilePath $python -ArgumentList @(('"{0}"' -f $fixture),'--root',('"{0}"' -f $serverRoot),'--port-file',('"{0}"' -f $portFile)) -PassThru
  for($i=0;$i -lt 100 -and !(Test-Path -LiteralPath $portFile);$i++){if($process.HasExited){throw 'Fixture server exited'};Start-Sleep -Milliseconds 100}
  if(!(Test-Path -LiteralPath $portFile)){throw 'Fixture readiness timeout'}
