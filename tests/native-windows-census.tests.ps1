@@ -41,6 +41,7 @@ try{
   Check ((Status $r $n) -ceq 'PASS') "exact $n"
  }
  Check (@($r.results|Where-Object status -in @('ERROR','FAIL')).Count -eq 0) 'no failed functional probes'
+ if((Status $r 'ESE.file_cleanup') -cne 'PASS'){ $r.results|Where-Object name -eq 'ESE.file_cleanup'|ConvertTo-Json -Compress|Write-Host; Get-ChildItem -LiteralPath $root -Force -Recurse|ForEach-Object { Write-Host ('Synthetic remainder: '+$_.Name+' directory='+$_.PSIsContainer) } }
  Check ((Status $r 'ESE.file_cleanup') -ceq 'PASS') 'ESE cleanup'
  Check (@(Get-ChildItem -LiteralPath $root -Force).Count -eq 0) 'synthetic scratch cleaned'
  foreach($v in 14,15,23){
