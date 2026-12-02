@@ -1,0 +1,72 @@
+name: Windows native capability smoke
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-native-capability-smoke.yml'
+      - 'tests/windows-native-capability-smoke.ps1'
+      - 'scripts/census/**'
+      - 'tests/bootstrap-census.tests.ps1'
+      - 'tests/gitlab-service-census.tests.ps1'
+      - 'tests/native-windows-census.tests.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-census-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Exact census regression
+        run: ./tests/native-windows-census.tests.ps1
+      - name: GitLab donor regression
+        run: ./tests/gitlab-service-census.tests.ps1
+      - name: Integrated bootstrap regression
+        run: ./tests/bootstrap-census.tests.ps1
+  package:
+    needs: smoke
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Build source-only candidate and verify roundtrip
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $stage=Join-Path $env:RUNNER_TEMP 'bootstrap-stage'
+          $output=Join-Path $env:RUNNER_TEMP 'bootstrap-artifact'
+          $null=New-Item -ItemType Directory -Path $stage,$output
+          $names=@('Bootstrap-Census.ps1','Native-Windows-Census.ps1','GitLab-Service-Census.ps1','README.md')
+          foreach($name in $names){Copy-Item -LiteralPath (Join-Path 'scripts/census' $name) -Destination (Join-Path $stage $name)}
+          $sums=@(foreach($name in $names){(Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash.ToLowerInvariant()+'  '+$name})
+          Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Value $sums -Encoding ASCII
+          $zip=Join-Path $output 'Native-Capability-Bootstrap.zip'
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+          $expanded=Join-Path $env:RUNNER_TEMP 'bootstrap-expanded'
+          Expand-Archive -LiteralPath $zip -DestinationPath $expanded
+          foreach($name in ($names+@('SHA256SUMS.txt'))){
+            if((Get-FileHash -LiteralPath (Join-Path $stage $name)).Hash -cne (Get-FileHash -LiteralPath (Join-Path $expanded $name)).Hash){throw 'Package mismatch'}
+          }
+          $hash=(Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path $output 'Native-Capability-Bootstrap.zip.sha256') -Value ($hash+'  Native-Capability-Bootstrap.zip') -Encoding ASCII
+          Write-Host ('PACKAGE SHA256 '+$hash)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: native-capability-bootstrap-candidate
+          path: ${{ runner.temp }}/bootstrap-artifact
+          if-no-files-found: error
+          retention-days: 7
