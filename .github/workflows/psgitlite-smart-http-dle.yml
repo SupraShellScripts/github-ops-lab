@@ -1,0 +1,59 @@
+name: PSGitLite smart HTTP DLE qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/psgitlite-smart-http-dle.yml'
+      - 'tests/psgitlite-remote/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: psgitlite-smart-http-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-wire:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            shell: powershell
+          - os: windows-2022
+            shell: pwsh
+          - os: ubuntu-24.04
+            shell: pwsh
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Native Git server and source-only PowerShell DLE client
+        shell: ${{ matrix.shell }}
+        run: ./tests/psgitlite-remote/Test-RemoteDle.ps1
+  public-advertisement:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [github, gitlab]
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Live read-only public smart HTTP advertisement
+        shell: powershell
+        env:
+          FIXTURE_PROVIDER: ${{ matrix.provider }}
+        run: |
+          $ErrorActionPreference='Stop'
+          Import-Module ./tests/psgitlite-remote/PSGitLiteRemote.psm1 -Force
+          $remote=switch($env:FIXTURE_PROVIDER){
+            'github' {'https://github.com/octocat/Hello-World.git'}
+            'gitlab' {'https://gitlab.com/gitlab-org/gitlab-test.git'}
+            default {throw 'Unknown public fixture'}
+          }
+          $r=Get-GitLiteRemoteHead -RemoteUri $remote -WorksetId synthetic-no-write -AuthorizedRead
+          if($r.reference_count -lt 1 -or $r.protocol -cne 'smart-http-v0-sha1' -or $r.write_authority){throw 'Live advertisement not qualified'}
+          Write-Host ('LIVE_READ_ONLY '+$env:FIXTURE_PROVIDER+' refs='+$r.reference_count+' protocol='+$r.protocol)
