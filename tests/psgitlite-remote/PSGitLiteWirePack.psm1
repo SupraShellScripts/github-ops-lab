@@ -2,7 +2,7 @@
 # Windows PowerShell 5.1 + built-in .NET. No external Git process.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-native/PSGitLiteCore.psm1') -Force
+Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-native/PSGitLiteCore.psm1') -ErrorAction Stop
 $script:Bound=16777216
 $script:ObjectBound=1048576
 $script:Ascii=[Text.Encoding]::ASCII

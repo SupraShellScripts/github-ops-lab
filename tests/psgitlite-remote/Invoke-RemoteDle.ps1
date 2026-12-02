@@ -13,7 +13,7 @@ param(
  [ValidateSet('Json','Human')][string]$OutputFormat='Json'
 )
 $ErrorActionPreference='Stop'
-Import-Module (Join-Path $PSScriptRoot 'PSGitLiteRemote.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'PSGitLiteRemote.psm1') -ErrorAction Stop
 $common=@{RemoteUri=$RemoteUri;WorksetId=$WorksetId;Credential=$Credential}
 switch($Command){
  Inspect {$result=Get-GitLiteRemoteHead @common -AuthorizedRead:$AuthorizedRead}

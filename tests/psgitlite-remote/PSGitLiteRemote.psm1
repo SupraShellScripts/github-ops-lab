@@ -2,9 +2,9 @@
 # Native PowerShell / built-in .NET. No git.exe, shell execution or credential discovery.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-dle/PSGitLiteDle.psm1') -Force
-Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-native/PSGitLiteCore.psm1') -Force
-Import-Module (Join-Path $PSScriptRoot 'PSGitLiteWirePack.psm1') -Force
+Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-dle/PSGitLiteDle.psm1') -ErrorAction Stop
+Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-native/PSGitLiteCore.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'PSGitLiteWirePack.psm1') -ErrorAction Stop
 Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'psgitlite-dle/PSGitLiteRecoveryV2.psm1')
 $script:Ascii=[Text.Encoding]::ASCII
 $script:Utf8=[Text.UTF8Encoding]::new($false,$true)

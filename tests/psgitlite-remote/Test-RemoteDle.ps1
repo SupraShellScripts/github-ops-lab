@@ -3,11 +3,11 @@ $ErrorActionPreference='Stop'
 $root=Join-Path $env:RUNNER_TEMP ('remote-dle-'+(New-Guid))
 $null=New-Item -ItemType Directory -Path $root
 $serverRoot=Join-Path $root 'remotes';$null=New-Item -ItemType Directory -Path $serverRoot
-Import-Module (Join-Path $PSScriptRoot '../psgitlite-dle/PSGitLiteDle.psm1') -Force
-Import-Module (Join-Path $PSScriptRoot '../psgitlite-dle/PSGitLiteRecoveryV2.psm1') -Force
-Import-Module (Join-Path $PSScriptRoot 'PSGitLiteRemote.psm1') -Force
-Import-Module (Join-Path $PSScriptRoot 'PSGitLiteWirePack.psm1') -Force
-Import-Module (Join-Path $PSScriptRoot '../psgitlite-native/PSGitLiteCore.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'PSGitLiteRemote.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot '../psgitlite-dle/PSGitLiteDle.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot '../psgitlite-dle/PSGitLiteRecoveryV2.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'PSGitLiteWirePack.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot '../psgitlite-native/PSGitLiteCore.psm1') -ErrorAction Stop
 $checks=0;$process=$null
 function Check($ok,[string]$name){if(!$ok){throw "FAIL: $name"};$script:checks++;Write-Host "PASS: $name"}
 function Reject([scriptblock]$action,[string]$expected,[string]$name){

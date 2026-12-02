@@ -58,7 +58,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           Import-Module ./tests/psgitlite-remote/PSGitLiteRemote.psm1 -Force
-          $r=Get-GitLiteRemoteHead -RemoteUri 'https://github.com/octocat/Hello-World.git' -WorksetId synthetic-no-write -AuthorizedRead
+          $r=Get-GitLiteRemoteHead -RemoteUri 'https://github.com/SupraShellScripts/github-ops-lab.git' -WorksetId synthetic-no-write -AuthorizedRead
           if($r.reference_count -lt 1 -or $r.protocol -cne 'smart-http-v0-sha1' -or $r.write_authority){throw 'Live advertisement not qualified'}
           Write-Host ('LIVE_READ_ONLY github refs='+$r.reference_count+' protocol='+$r.protocol)
   live-gitlab:
