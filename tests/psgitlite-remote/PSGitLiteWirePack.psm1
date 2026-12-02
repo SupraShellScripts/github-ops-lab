@@ -27,8 +27,10 @@ function Write-GitLiteWirePack {
    if($size){$v=$v -bor 128};$m.WriteByte([byte]$v)
    while($size){$v=$size -band 127;$size=$size -shr 7;if($size){$v=$v -bor 128};$m.WriteByte([byte]$v)}
    $m.WriteByte(0x78);$m.WriteByte(0x9c)
-   $def=[IO.Compression.DeflateStream]::new($m,[IO.Compression.CompressionMode]::Compress,$true)
-   try{if($o.Data.Length){$def.Write($o.Data,0,$o.Data.Length)}else{$def.Write($o.Data,0,0)}}finally{$def.Dispose()}
+   if(!$o.Data.Length){$m.WriteByte(3);$m.WriteByte(0)}else{
+    $def=[IO.Compression.DeflateStream]::new($m,[IO.Compression.CompressionMode]::Compress,$true)
+    try{$def.Write($o.Data,0,$o.Data.Length)}finally{$def.Dispose()}
+   }
    Write32 $m (Adler $o.Data)
    if($m.Length -gt $script:Bound){throw 'PACK_WIRE_LIMIT'}
   }
