@@ -307,7 +307,7 @@ namespace NativeCensus {
             try {
                 # Only expected ESE file names in this newly created isolated directory.
                 foreach ($item in @(Get-ChildItem -LiteralPath $eseDir -Force -ErrorAction Stop)) {
-                    if (-not $item.PSIsContainer -and -not ($item.Attributes -band 1024) -and $item.Name -match '^(census\.edb(\.jfm)?|temp\.edb(\.jfm)?|edb[a-z0-9]*\.(log|jtx|jrs|chk|jcp)|res[0-9]+\.log)$') {
+                    if (-not $item.PSIsContainer -and -not ($item.Attributes -band 1024) -and $item.Name -match '^(census\.(edb(\.jfm)?|jfm)|temp\.(edb(\.jfm)?|jfm)|edb[a-z0-9]*\.(log|jtx|jrs|chk|jcp)|res[0-9]+\.log)$') {
                         Remove-Item -LiteralPath $item.FullName -ErrorAction Stop -Confirm:$false
                     }
                 }
