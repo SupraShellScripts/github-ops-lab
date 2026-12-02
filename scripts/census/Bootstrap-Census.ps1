@@ -14,10 +14,10 @@ if($GitLabAuthorizedRead -and (-not $GitLabBaseUri -or $GitLabProjectId -lt 1)){
 $opt=@{LocalTests=$LocalTests;ArchiveTest=$ArchiveTest;DotNetReadTest=$DotNetReadTest;EseTest=$EseTest;PstRootTest=$PstRootTest;ScratchRoot=$ScratchRoot}
 if($PstPath){$opt.PstPath=$PstPath}
 if($HttpsEndpoint){$opt.HttpsEndpoint=$HttpsEndpoint}
-$native=ConvertFrom-Json ((& $nativePath @opt)-join [Environment]::NewLine)
+$native=ConvertFrom-Json ((& $nativePath @opt)-join "`n")
 $gitOpt=@{}
 if($GitLabAuthorizedRead){$gitOpt=@{BaseUri=$GitLabBaseUri;ProjectId=$GitLabProjectId;AuthorizedRead=$true};if($GitLabAccessToken){$gitOpt.AccessToken=$GitLabAccessToken}}
-$git=ConvertFrom-Json ((& $gitPath @gitOpt)-join [Environment]::NewLine)
+$git=ConvertFrom-Json ((& $gitPath @gitOpt)-join "`n")
 function HasPass($r,[string]$name){return (@($r.results|Where-Object {$_.name -ceq $name -and $_.status -ceq 'PASS'}).Count -eq 1)}
 $decisions=@()
 $localOk=(HasPass $native 'Local.binary_roundtrip') -and (HasPass $native 'Local.sha256') -and (HasPass $native 'Local.json_roundtrip')
