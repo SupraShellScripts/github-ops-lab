@@ -72,7 +72,7 @@ try{
   $rs.SessionStateProxy.LanguageMode='ConstrainedLanguage'
   $null=$ps.AddCommand($scriptPath).AddParameter('EseTest',$true)
   $output=$ps.Invoke()
-  if($ps.HadErrors){throw 'Constrained Language synthetic invocation produced errors'}
+  if($ps.HadErrors){foreach($e in $ps.Streams.Error){Write-Host ('Synthetic CLM error: '+$e.FullyQualifiedErrorId+'; '+$e.Exception.Message+'; '+$e.InvocationInfo.PositionMessage)};throw 'Constrained Language synthetic invocation produced errors'}
   $clm=ConvertFrom-Json ($output -join [Environment]::NewLine)
   Check ((Status $clm 'ESE.functional') -ceq 'NOT_TESTED') 'simulated constrained mode skips native compilation'
   Check ((@($clm.results|Where-Object name -eq 'PowerShell.language_mode')[0].detail) -ceq 'ConstrainedLanguage') 'constrained mode observed'
