@@ -31,6 +31,7 @@ function Request([uri]$uri,[string]$service,[string]$method,[byte[]]$body,[pscre
  else{$target+='/git-'+$service;$expected='application/x-git-'+$service+'-result'}
  $req=[Net.HttpWebRequest][Net.WebRequest]::Create($target)
  $req.Method=$method;$req.AllowAutoRedirect=$false;$req.Timeout=30000;$req.ReadWriteTimeout=30000
+ $req.CachePolicy=[Net.Cache.RequestCachePolicy]::new([Net.Cache.RequestCacheLevel]::NoCacheNoStore)
  $req.UseDefaultCredentials=$false;$req.Accept=$expected;$req.UserAgent='PSGitLite-DLE-RDTE/0.1'
  if($credential){
   $name=$credential.UserName
