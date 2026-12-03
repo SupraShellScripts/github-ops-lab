@@ -1,0 +1,123 @@
+name: Generic native TLS transport cost
+on:
+  push:
+    branches: [experiment/transport-cost-20261203]
+    paths: [.github/workflows/transport-cost.yml]
+permissions: {}
+jobs:
+  transport:
+    name: Transport (${{ matrix.os }} / ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os: linux
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+          - runner: windows-2025
+            os: windows
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    env:
+      GO111MODULE: "off"
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      EXPECTED_OS: ${{ matrix.os }}
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Run randomized blocked transport experiment
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./transport-cost.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo CLEANUP=PASS' EXIT
+          cd "$d"
+          go version
+          test "$(go env GOOS)" = "$EXPECTED_OS"
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          cat > probe.go <<'GO'
+          package main
+          
+          import (
+           "context"
+           "crypto/tls"
+           "crypto/x509"
+           "encoding/json"
+           "fmt"
+           "io"
+           "log"
+           "math/rand"
+           "net/http"
+           "net/http/httptest"
+           "net/http/httptrace"
+           "os"
+           "runtime"
+           "sort"
+           "sync"
+           "sync/atomic"
+           "time"
+          )
+          
+          type Cell struct { Fresh bool; Workers, DelayMS int }
+          type Row struct { Cell; Block, Requests, OK, Handshakes int; WallMS, P50MS, P95MS, MaxMS, OpsPerSec float64; AllocBytes uint64; PeakActive int32 }
+          const n=48
+          const blocks=3
+          const payload="synthetic-ok"
+          func ms(d time.Duration) float64 {return float64(d)/float64(time.Millisecond)}
+          func emit(v any) {b,e:=json.Marshal(v);if e!=nil {panic(e)};fmt.Println(string(b))}
+          func transport(s *httptest.Server, fresh bool, trusted bool) *http.Transport {
+           roots:=x509.NewCertPool();if trusted {roots.AddCert(s.Certificate())}
+           return &http.Transport{Proxy:nil,DisableKeepAlives:fresh,MaxIdleConns:32,MaxIdleConnsPerHost:32,MaxConnsPerHost:32,TLSClientConfig:&tls.Config{RootCAs:roots,MinVersion:tls.VersionTLS12}}
+          }
+          func run(c Cell, block int) Row {
+           var active,peak atomic.Int32
+           server:=httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+            a:=active.Add(1);defer active.Add(-1)
+            for {p:=peak.Load();if a<=p||peak.CompareAndSwap(p,a){break}}
+            time.Sleep(time.Duration(c.DelayMS)*time.Millisecond)
+            _,_=io.WriteString(w,payload)
+           }))
+           server.Config.ErrorLog=log.New(io.Discard,"",0);server.StartTLS();defer server.Close()
+           tr:=transport(server,c.Fresh,true);defer tr.CloseIdleConnections()
+           client:=&http.Client{Transport:tr,Timeout:3*time.Second}
+           // Warm up outside the measured interval; pooled cells retain the warm connection.
+           for i:=0;i<4;i++ {r,e:=client.Get(server.URL);if e!=nil {panic(e)};b,e:=io.ReadAll(r.Body);r.Body.Close();if e!=nil||r.StatusCode!=200||string(b)!=payload {panic("warmup failed")}}
+           peak.Store(0);runtime.GC();var before,after runtime.MemStats;runtime.ReadMemStats(&before)
+           var ok,hs atomic.Int32;var next atomic.Int32;var wg sync.WaitGroup;lat:=make([]float64,n)
+           start:=time.Now()
+           for w:=0;w<c.Workers;w++ {wg.Add(1);go func(){defer wg.Done();for {i:=int(next.Add(1))-1;if i>=n{return};t:=time.Now()
+            ctx:=httptrace.WithClientTrace(context.Background(),&httptrace.ClientTrace{TLSHandshakeDone:func(_ tls.ConnectionState,e error){if e==nil{hs.Add(1)}}})
+            req,_:=http.NewRequestWithContext(ctx,http.MethodGet,server.URL,nil);r,e:=client.Do(req)
+            if e==nil {b,e:=io.ReadAll(io.LimitReader(r.Body,128));r.Body.Close();if e==nil&&r.StatusCode==200&&string(b)==payload {ok.Add(1)}}
+            lat[i]=ms(time.Since(t))
+           }}()};wg.Wait();elapsed:=time.Since(start);runtime.ReadMemStats(&after)
+           sort.Float64s(lat);return Row{Cell:c,Block:block,Requests:n,OK:int(ok.Load()),Handshakes:int(hs.Load()),WallMS:ms(elapsed),P50MS:lat[23],P95MS:lat[45],MaxMS:lat[47],OpsPerSec:float64(n)/elapsed.Seconds(),AllocBytes:after.TotalAlloc-before.TotalAlloc,PeakActive:peak.Load()}
+          }
+          func fault(name string, block int) bool {
+           var hits atomic.Int32
+           s:=httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){hits.Add(1);switch name{case "status":w.WriteHeader(503);case "delay":<-r.Context().Done();return};_,_=io.WriteString(w,payload)}))
+           s.Config.ErrorLog=log.New(io.Discard,"",0);s.StartTLS();defer s.Close()
+           tr:=transport(s,true,name!="untrusted");defer tr.CloseIdleConnections()
+           client:=&http.Client{Transport:tr,Timeout:3*time.Second};if name=="delay" {client.Timeout=150*time.Millisecond}
+           t:=time.Now();r,e:=client.Get(s.URL);status:=0;body:="";if e==nil{status=r.StatusCode;b,re:=io.ReadAll(r.Body);r.Body.Close();if re==nil{body=string(b)}}
+           pass:=false;switch name{case "good":pass=e==nil&&status==200&&body==payload&&hits.Load()==1;case "status":pass=e==nil&&status==503&&hits.Load()==1;case "delay":pass=e!=nil&&status==0;case "untrusted":pass=e!=nil&&hits.Load()==0}
+           emit(map[string]any{"kind":"fault","name":name,"block":block,"pass":pass,"hits":hits.Load(),"elapsed_ms":ms(time.Since(t)),"http_status":status});return pass
+          }
+          func main(){
+           emit(map[string]any{"kind":"environment","os":runtime.GOOS,"arch":runtime.GOARCH,"go":runtime.Version(),"logical_cpu":runtime.NumCPU(),"gomaxprocs":runtime.GOMAXPROCS(0),"requests_per_cell":n,"blocks":blocks,"seed":20261203})
+           cells:=[]Cell{};for _,fresh:=range []bool{false,true}{for _,workers:=range []int{1,4,16}{for _,delay:=range []int{0,10}{cells=append(cells,Cell{fresh,workers,delay})}}}
+           rng:=rand.New(rand.NewSource(20261203));failed:=false
+           for b:=1;b<=blocks;b++{order:=rng.Perm(len(cells));for _,i:=range order {row:=run(cells[i],b);emit(row);if row.OK!=n||(row.Fresh&&row.Handshakes!=n)||(!row.Fresh&&row.Handshakes>n)||row.PeakActive>int32(row.Workers){failed=true}};for _,name:=range []string{"good","status","delay","untrusted"}{if !fault(name,b){failed=true}}}
+           emit(map[string]any{"kind":"closeout","cells":len(cells)*blocks,"faults":4*blocks,"pass":!failed});if failed{os.Exit(1)}
+          }
+          GO
+          gofmt -w probe.go
+          test "$(git hash-object probe.go)" = b85c312c91ccdbf1e1cc775c934416fdc31506b5
+          go vet probe.go
+          go build -trimpath -o probe.exe probe.go
+          ./probe.exe
