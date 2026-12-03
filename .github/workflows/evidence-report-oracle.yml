@@ -1,0 +1,36 @@
+name: Independent structured evidence report oracle
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/evidence-report-oracle.yml'
+      - 'tests/cited-evidence-oracle.py'
+      - 'tests/cited-evidence-oracle.tests.ps1'
+      - 'scripts/evidence/New-CitedEvidenceReport.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-oracle:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: python --version
+      - run: python ./tests/cited-evidence-oracle.py selftest
+      - run: ./tests/cited-evidence-oracle.tests.ps1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: cited-evidence-oracle-${{ matrix.shell }}
+          path: ${{ runner.temp }}/cited-evidence-oracle-artifact
+          if-no-files-found: warn
+          retention-days: 7
