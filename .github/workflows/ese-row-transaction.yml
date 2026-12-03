@@ -1,28 +1,38 @@
 name: Disposable ESE row transaction qualification
 on:
+  push:
+    branches:
+      - qual/ese-transaction-census-20261203
+    paths:
+      - '.github/workflows/ese-row-transaction.yml'
+      - 'tests/ese-row-transaction.ps1'
   pull_request:
-    branches: [main]
+    branches:
+      - main
     paths:
       - '.github/workflows/ese-row-transaction.yml'
       - 'tests/ese-row-transaction.ps1'
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ese-row-transaction-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  native:
+  windows51:
     runs-on: windows-2022
     timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
-      - name: Synthetic native ESE rows and transactions
-        shell: ${{ matrix.shell }}
+      - name: Native ESE rows and transactions
+        shell: powershell
+        run: ./tests/ese-row-transaction.ps1
+  windows7:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Native ESE rows and transactions
+        shell: pwsh
         run: ./tests/ese-row-transaction.ps1
