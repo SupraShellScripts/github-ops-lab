@@ -162,9 +162,18 @@ function Publish-GitLiteDleRemote {
  $bytes=Request $RemoteUri 'receive-pack' 'POST' $body $Credential -SyntheticLoopback:$SyntheticLoopback
  [int]$p=0;$a=ReadPkt $bytes ([ref]$p);$b=ReadPkt $bytes ([ref]$p);$end=ReadPkt $bytes ([ref]$p)
  if($a.flush -or $a.text.TrimEnd([char]10) -cne 'unpack ok' -or $b.flush -or $b.text.TrimEnd([char]10) -cne ('ok '+$ref) -or !$end.flush -or $p -ne $bytes.Length){throw 'REMOTE_PUSH_NOT_CONFIRMED_RECONCILE'}
- $readback=Get-GitLiteRemoteHead -RemoteUri $RemoteUri -WorksetId $WorksetId -AuthorizedRead -Credential $Credential -SyntheticLoopback:$SyntheticLoopback
+ # The server may already have committed the update. Never classify lost readback
+ # as an ordinary retryable read error or automatically replay the POST.
+ try {
+  $readback=Get-GitLiteRemoteHead -RemoteUri $RemoteUri -WorksetId $WorksetId -AuthorizedRead -Credential $Credential -SyntheticLoopback:$SyntheticLoopback
+ } catch {throw 'REMOTE_POST_READBACK_UNAVAILABLE_RECONCILE'}
  if($readback.head -cne $local.head){throw 'REMOTE_POST_READBACK_CHANGED_RECONCILE'}
  return @{status='PUBLISHED_VERIFIED';head=$local.head;previous_head=$old;ref=$ref;post_performed=$true;objects=$local.object_ids.Count}
+}
+function Assert-RestoreParent([string]$path){
+ $parent=[IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($path))
+ if(!$parent.Exists){throw 'REMOTE_RESTORE_PARENT_REQUIRED'}
+ while($parent){if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'REMOTE_RESTORE_REPARSE'};$parent=$parent.Parent}
 }
 function Restore-GitLiteDleRemote {
  [CmdletBinding()]param(
@@ -174,9 +183,7 @@ function Restore-GitLiteDleRemote {
  Assert-Oid $ExpectedRemoteHead;if($ExpectedRemoteHead -ceq $script:Zero){throw 'REMOTE_EMPTY_RESTORE'}
  $ref=RemoteRef $WorksetId;$dest=[IO.Path]::GetFullPath($DestinationPath)
  if(Test-Path -LiteralPath $dest){throw 'REMOTE_RESTORE_FRESH_DESTINATION_REQUIRED'}
- $parent=[IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($dest))
- if(!$parent.Exists){throw 'REMOTE_RESTORE_PARENT_REQUIRED'}
- while($parent){if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'REMOTE_RESTORE_REPARSE'};$parent=$parent.Parent}
+ Assert-RestoreParent $dest
  $ad=Advertisement $RemoteUri 'upload-pack' $Credential -SyntheticLoopback:$SyntheticLoopback
  if((Head $ad $ref) -cne $ExpectedRemoteHead){throw 'REMOTE_STALE_HEAD'}
  $caps=@();if($ad.capabilities -ccontains 'ofs-delta'){$caps+='ofs-delta'};if($ad.capabilities -ccontains 'no-progress'){$caps+='no-progress'}
@@ -186,19 +193,34 @@ function Restore-GitLiteDleRemote {
  [int]$p=0;$r=ReadPkt $bytes ([ref]$p)
  if($r.flush -or $r.text.TrimEnd([char]10) -cne 'NAK' -or $p+32 -gt $bytes.Length){throw 'REMOTE_FETCH_NEGOTIATION'}
  $pack=New-Object byte[] ($bytes.Length-$p);[Array]::Copy($bytes,$p,$pack,0,$pack.Length)
- # This destination is new and quarantined until the complete history is verified.
- $null=Initialize-GitLiteDle -RepositoryPath $dest
- $imported=Import-GitLiteWirePack -RepositoryPath $dest -Pack $pack
- if($imported.object_ids -cnotcontains $ExpectedRemoteHead){throw 'REMOTE_FETCH_HEAD_MISSING'}
- $directory=Join-Path $dest '.git/refs/airea51/dle';[void][IO.Directory]::CreateDirectory($directory)
- $localRef=Join-Path $directory $WorksetId
+ # Stage in a uniquely named sibling. Never initialize or write into a destination
+ # that a competing actor could have created during the network operation.
+ Assert-RestoreParent $dest
+ if(Test-Path -LiteralPath $dest){throw 'REMOTE_RESTORE_DESTINATION_CHANGED'}
+ $stage=[IO.Path]::Combine([IO.Path]::GetDirectoryName($dest),('.psgl-'+[guid]::NewGuid().ToString('N')))
+ if(Test-Path -LiteralPath $stage){throw 'REMOTE_RESTORE_STAGE_COLLISION'}
+ $localRef=$null
  try{
+  $null=Initialize-GitLiteDle -RepositoryPath $stage
+  $imported=Import-GitLiteWirePack -RepositoryPath $stage -Pack $pack
+  if($imported.object_ids -cnotcontains $ExpectedRemoteHead){throw 'REMOTE_FETCH_HEAD_MISSING'}
+  $directory=Join-Path $stage '.git/refs/airea51/dle';[void][IO.Directory]::CreateDirectory($directory)
+  $localRef=Join-Path $directory $WorksetId
   [IO.File]::WriteAllText($localRef,$ExpectedRemoteHead+[char]10,$script:Utf8)
-  $local=Objects $dest $WorksetId
+  $local=Objects $stage $WorksetId
   if($local.head -cne $ExpectedRemoteHead -or $local.object_ids.Count -ne $imported.count){throw 'REMOTE_FETCH_CLOSURE'}
   $after=Get-GitLiteRemoteHead -RemoteUri $RemoteUri -WorksetId $WorksetId -AuthorizedRead -Credential $Credential -SyntheticLoopback:$SyntheticLoopback
   if($after.head -cne $ExpectedRemoteHead){throw 'REMOTE_FETCH_STALE_RECONCILE'}
- }catch{if([IO.File]::Exists($localRef)){[IO.File]::Delete($localRef)};throw}
+  Assert-RestoreParent $dest
+  if(Test-Path -LiteralPath $dest){throw 'REMOTE_RESTORE_DESTINATION_CHANGED'}
+  # Same-parent move; a destination collision fails rather than merging trees.
+  try{[IO.Directory]::Move($stage,$dest)}catch{throw 'REMOTE_RESTORE_PROMOTION_FAILED'}
+ }catch{
+  # Keep partial objects quarantined for local inspection, but no usable DLE ref.
+  # Do not recursively remove a path that might be subject to external races.
+  if($localRef -and [IO.File]::Exists($localRef)){[IO.File]::Delete($localRef)}
+  throw
+ }
  return @{status='RESTORED_VERIFIED_HISTORY';head=$ExpectedRemoteHead;ref=$ref;commits=$local.history.Count;objects=$local.object_ids.Count;recovery=$local.recovery;automatic_execution=$false}
 }
 Export-ModuleMember -Function Get-GitLiteRemoteHead,Publish-GitLiteDleRemote,Restore-GitLiteDleRemote
