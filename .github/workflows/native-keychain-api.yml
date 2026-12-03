@@ -1,0 +1,108 @@
+name: Native isolated Keychain API lifecycle
+on:
+  push:
+    branches: [experiment/native-credential-lifecycle-20261203]
+    paths: [.github/workflows/native-keychain-api.yml]
+permissions: {}
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Native Security framework without interactive prompts
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 - <<'PY'
+          import ctypes as c, tempfile, pathlib, os, random, time, uuid, json
+          s=c.CDLL("/System/Library/Frameworks/Security.framework/Security")
+          cf=c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+          P=c.c_void_p; PP=c.POINTER(P); U=c.c_uint32; S=c.c_char_p
+          B=c.c_ubyte
+          def bind(name,params):
+              f=getattr(s,name); f.argtypes=params; f.restype=c.c_int32; return f
+          create=bind("SecKeychainCreate",[S,U,P,B,P,PP])
+          unlock=bind("SecKeychainUnlock",[P,U,P,B])
+          interact=bind("SecKeychainSetUserInteractionAllowed",[B])
+          add=bind("SecKeychainAddGenericPassword",[P,U,S,U,S,U,P,PP])
+          find=bind("SecKeychainFindGenericPassword",[P,U,S,U,S,c.POINTER(U),PP,PP])
+          free=bind("SecKeychainItemFreeContent",[P,P])
+          modify=bind("SecKeychainItemModifyAttributesAndData",[P,P,U,P])
+          remove=bind("SecKeychainItemDelete",[P])
+          destroy=bind("SecKeychainDelete",[P])
+          cf.CFRelease.argtypes=[P]; cf.CFRelease.restype=None
+          NOT_FOUND=-25300; DUPLICATE=-25299
+          def check(status,stage,expected=0):
+              if status!=expected: raise RuntimeError(stage+":OSStatus="+str(status))
+          def buf(value): return c.create_string_buffer(value,len(value))
+          def read(k,service):
+              n=U(); value=P(); item=P()
+              status=find(k,len(service),service,9,b"synthetic",c.byref(n),c.byref(value),c.byref(item))
+              if status==NOT_FOUND: return None,None
+              check(status,"find")
+              try:
+                  result=c.string_at(value,n.value)
+              finally:
+                  check(free(None,value),"free")
+              return result,item
+          def read_value(k,service):
+              value,item=read(k,service)
+              if item: cf.CFRelease(item)
+              return value
+          def insert(k,service,value,expected=0):
+              item=P(); data=buf(value)
+              try:
+                  status=add(k,len(service),service,9,b"synthetic",len(value),data,c.byref(item))
+                  check(status,"add",expected)
+              finally:
+                  c.memset(data,0,len(value))
+                  if item: cf.CFRelease(item)
+          def delete(k,service):
+              value,item=read(k,service)
+              if item:
+                  try: check(remove(item),"delete")
+                  finally: cf.CFRelease(item)
+          check(interact(0),"no-interaction")
+          rng=random.Random(437); count=0
+          with tempfile.TemporaryDirectory(prefix="native-keychain-") as root:
+              path=pathlib.Path(root)/"fixture.keychain-db"; keychain=P()
+              password=os.urandom(24).hex().encode(); pw=buf(password)
+              created=False
+              try:
+                  check(create(os.fsencode(path),len(password),pw,0,None,c.byref(keychain)),"create")
+                  created=True
+                  check(unlock(keychain,len(password),pw,1),"unlock")
+                  for block in range(3):
+                      sizes=[32,512]; rng.shuffle(sizes)
+                      for size in sizes:
+                          service=("synthetic-"+uuid.uuid4().hex).encode()
+                          a=os.urandom(size); b=os.urandom(size)
+                          assert a!=b and read_value(keychain,service) is None
+                          t=time.perf_counter_ns(); insert(keychain,service,a); t1=time.perf_counter_ns()
+                          assert read_value(keychain,service)==a; t2=time.perf_counter_ns()
+                          insert(keychain,service,b,DUPLICATE)
+                          assert read_value(keychain,service)==a
+                          value,item=read(keychain,service)
+                          assert value==a and item
+                          data=buf(b)
+                          try: check(modify(item,None,len(b),data),"modify")
+                          finally:
+                              c.memset(data,0,len(b))
+                              cf.CFRelease(item)
+                          assert read_value(keychain,service)==b
+                          assert read_value(keychain,service+b"-absent") is None
+                          delete(keychain,service)
+                          assert read_value(keychain,service) is None
+                          count+=1
+                          print("CELL "+json.dumps({"block":block,"bytes":size,"write_ns":t1-t,"read_ns":t2-t1,"checks":7}),flush=True)
+              finally:
+                  c.memset(pw,0,len(password))
+                  if created:
+                      status=destroy(keychain)
+                      cf.CFRelease(keychain)
+                      check(status,"destroy")
+                      assert not path.exists()
+                      print("OWNED_KEYCHAIN_CLEANUP=PASS",flush=True)
+          assert count==6 and not pathlib.Path(root).exists()
+          print("NATIVE_KEYCHAIN_API=6/6; CLEANUP=PASS",flush=True)
+          PY
