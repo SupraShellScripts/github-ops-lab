@@ -1,6 +1,7 @@
 # Independent native Git smart HTTP qualification. Git and Python are oracle-only.
 $ErrorActionPreference='Stop'
-$root=Join-Path $env:RUNNER_TEMP ('remote-dle-'+(New-Guid))
+# Keep the fixture root short: native Git temporary object names add path depth.
+$root=Join-Path $env:RUNNER_TEMP ('rd-'+([guid]::NewGuid().ToString('N').Substring(0,12)))
 $null=New-Item -ItemType Directory -Path $root
 $serverRoot=Join-Path $root 'remotes';$null=New-Item -ItemType Directory -Path $serverRoot
 Import-Module (Join-Path $PSScriptRoot 'PSGitLiteRemote.psm1') -ErrorAction Stop
@@ -83,6 +84,19 @@ try{
   Check $true "$kind restored object store passes native Git fsck"
   $null=Oracle @('-C',$bare,'fsck','--full','--no-reflogs')
   Check $true "$kind server object store passes native Git fsck after update"
+  # A competing actor creates a workspace while the pack is being fetched.
+  $raced=Join-Path $root ($kind+'-raced')
+  [IO.File]::WriteAllText((Join-Path $serverRoot '.race-next-fetch'),'1')
+  Reject {Restore-GitLiteDleRemote -RemoteUri $remote -DestinationPath $raced -WorksetId demo -ExpectedRemoteHead $d.Head -AuthorizedRead -SyntheticLoopback} 'REMOTE_RESTORE_DESTINATION_CHANGED' "$kind restore refuses a destination created during fetch"
+  Check (([IO.File]::ReadAllText((Join-Path $raced 'sentinel.txt')) -ceq 'competing workspace') -and !(Test-Path -LiteralPath (Join-Path $raced '.git'))) "$kind competing workspace stays untouched"
+  # Lose readback AFTER the independent native server accepted a new update.
+  $e=New-GitLiteDleCheckpoint -RepositoryPath $fresh -WorksetId demo -SchemaVariant v2 -EventKind CHECKPOINT -RequestId request-e -StepId independent-next -Phase Verify -Status VERIFIED -Message 'Synthetic checkpoint' -NextBaton 'Observe prior write' -ExpectedHead $d.Head
+  [IO.File]::WriteAllText((Join-Path $serverRoot '.fail-next-upload-advertisement'),'1')
+  Reject {Publish-GitLiteDleRemote -RemoteUri $remote -RepositoryPath $fresh -WorksetId demo -ExpectedRemoteHead $d.Head -AuthorizedWrite -SyntheticLoopback} 'REMOTE_POST_READBACK_UNAVAILABLE_RECONCILE' "$kind committed write with lost readback requires reconciliation"
+  $observed=@(Oracle @('-C',$bare,'rev-parse',$ref))[-1]
+  Check ([string]$observed -ceq $e.Head) "$kind independent native oracle confirms uncertain write"
+  $retry=Publish-GitLiteDleRemote -RemoteUri $remote -RepositoryPath $fresh -WorksetId demo -ExpectedRemoteHead $d.Head -AuthorizedWrite -SyntheticLoopback
+  Check ($retry.status -ceq 'ALREADY_SYNCED' -and !$retry.post_performed -and $retry.head -ceq $e.Head) "$kind reconciliation does not replay a committed write"
  }
  # Independently validate a wire pack with empty and larger UTF-8/binary payload.
  $packRoot=Join-Path $root 'pack-origin';$dest=Join-Path $root 'pack-dest'
