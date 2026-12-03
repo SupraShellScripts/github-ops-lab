@@ -1,0 +1,119 @@
+name: Generic native durable publication cost
+on:
+  push:
+    branches: [experiment/publication-cost-20261203]
+    paths: [.github/workflows/publication-cost.yml]
+permissions: {}
+jobs:
+  publication:
+    name: Publication (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Run randomized blocked publication experiment
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./publication-cost.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo CLEANUP=PASS' EXIT
+          cd "$d"
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          cat > probe.py <<'PY'
+          import errno, hashlib, itertools, json, os, pathlib, platform, random, statistics, subprocess, tempfile, time
+          
+          def emit(v):
+              print(json.dumps(v, sort_keys=True), flush=True)
+          
+          def publish(root, name, data, sync_directory, inject=None):
+              stage = root / (name + '.stage')
+              final = root / name
+              published = False
+              try:
+                  with stage.open('xb') as f:
+                      f.write(data)
+                      f.flush()
+                      os.fsync(f.fileno())
+                  if inject == 'before':
+                      raise OSError(errno.EIO, 'fixture failure before publication')
+                  os.link(stage, final)
+                  published = True
+                  stage.unlink()
+                  if inject == 'after':
+                      raise OSError(errno.EIO, 'fixture failure before directory sync')
+                  if sync_directory:
+                      fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                      try:
+                          os.fsync(fd)
+                      finally:
+                          os.close(fd)
+                  return 'synced' if sync_directory else 'file_synced_only'
+              except OSError:
+                  return 'uncertain' if published else 'not_published'
+              finally:
+                  stage.unlink(missing_ok=True)
+          
+          def cell(root, sync_directory, size, block):
+              data = bytes([size % 251]) * size
+              durations = []
+              cpu = time.process_time_ns()
+              start = time.perf_counter_ns()
+              for i in range(32):
+                  name = f'item-{i}'
+                  t = time.perf_counter_ns()
+                  status = publish(root, name, data, sync_directory)
+                  durations.append((time.perf_counter_ns() - t) / 1e6)
+                  assert status == ('synced' if sync_directory else 'file_synced_only')
+              wall = (time.perf_counter_ns() - start) / 1e6
+              cpu_ms = (time.process_time_ns() - cpu) / 1e6
+              assert len(list(root.iterdir())) == 32
+              for p in root.iterdir():
+                  assert p.read_bytes() == data
+                  p.unlink()
+              durations.sort()
+              emit(dict(kind='cell', block=block, directory_sync=sync_directory, payload_bytes=size, operations=32,
+                        wall_ms=wall, process_cpu_ms=cpu_ms, p50_ms=statistics.median(durations), p95_ms=durations[30],
+                        max_ms=durations[-1], verified_bytes=32*size, ops_per_second=32000/wall))
+          
+          def faults(root, block):
+              data = b'fixture'
+              assert publish(root, 'before', data, True, 'before') == 'not_published'
+              assert not (root/'before').exists() and not (root/'before.stage').exists()
+              assert publish(root, 'after', data, True, 'after') == 'uncertain'
+              assert (root/'after').read_bytes() == data and not (root/'after.stage').exists()
+              assert publish(root, 'after', b'other', True) == 'not_published'
+              assert (root/'after').read_bytes() == data and not (root/'after.stage').exists()
+              (root/'after').unlink()
+              emit(dict(kind='fault', block=block, before_publication='PASS', after_publication='PASS_UNCERTAIN', collision='PASS_PRESERVED'))
+          
+          def main():
+              rng = random.Random(20261203)
+              cells = list(itertools.product([False, True], [128, 4096]))
+              with tempfile.TemporaryDirectory(prefix='publication-fixture-') as name:
+                  root = pathlib.Path(name)
+                  emit(dict(kind='environment', os=platform.system(), machine=platform.machine(), python=platform.python_version(),
+                            cpu_count=os.cpu_count(), filesystem=subprocess.check_output(['stat','-f','-c','%T',name], text=True).strip(),
+                            seed=20261203, blocks=3, requests_per_cell=32))
+                  for block in range(1,4):
+                      rng.shuffle(cells)
+                      for policy,size in cells:
+                          cell(root,policy,size,block)
+                      faults(root,block)
+                  assert not list(root.iterdir())
+              assert not root.exists()
+              emit(dict(kind='closeout', cells=12, fault_checks=9, cleanup='PASS', power_loss_qualified=False))
+          if __name__ == '__main__':
+              main()
+          PY
+          test "$(git hash-object probe.py)" = 6535311eae23f304e2643ac42ae9164e84f7a95c
+          python -B probe.py
