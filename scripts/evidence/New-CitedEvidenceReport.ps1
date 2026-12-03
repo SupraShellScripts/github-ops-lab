@@ -31,17 +31,19 @@ function ReadBoundedJson([string]$path){
 }
 function CheckShape($obj,[string]$fields){
  if($null -eq $obj -or $obj -is [array] -or $obj -isnot [pscustomobject]){throw 'Object required.'}
- if((@($obj.PSObject.Properties.Name|Sort-Object)-join ',') -cne $fields){throw 'Unexpected or missing fields.'}
+ [string[]]$names=@($obj.PSObject.Properties.Name)
+ [Array]::Sort($names,[StringComparer]::Ordinal)
+ if(($names-join ',') -cne $fields){throw 'Unexpected or missing fields.'}
 }
 function IsoDate([string]$s){
- if($s -cnotmatch '^\d{4}-\d{2}-\d{2}$'){throw 'ISO calendar date required.'}
+ if($s -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z'){throw 'ISO calendar date required.'}
  return [datetime]::ParseExact($s,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
 }
 function CheckId($value){
- if($value -isnot [string] -or $value -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$'){throw 'Invalid evidence identifier.'}
+ if($value -isnot [string] -or $value -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\z'){throw 'Invalid evidence identifier.'}
 }
 function CheckText($value){
- if($value -isnot [string] -or $value.Length -lt 1 -or $value.Length -gt 500 -or $value -match '[\x00-\x1f\x7f]'){throw 'Invalid bounded single-line evidence text.'}
+ if($value -isnot [string] -or $value.Length -lt 1 -or $value.Length -gt 500 -or $value -match '[\x00-\x1f\x7f-\x9f\u2028\u2029]'){throw 'Invalid bounded single-line evidence text.'}
 }
 function EscapeMd([string]$s){
  return ($s.Replace('&','&amp;').Replace('<','&lt;').Replace('>','&gt;') -replace '([\\\[\]\x60*_!#|])','\$1')
@@ -77,7 +79,17 @@ if($SelectionPath){
  }
  $selectionSha=$sel.sha256
 }else{$selected=@($eligible.Values)}
-$selected=@($selected|Sort-Object occurred_on,evidence_id)
+# ISO dates and ASCII identifiers form an unambiguous ordinal key.
+# The identifier is already unique under the existing duplicate policy.
+[string[]]$keys=@()
+$byKey=@{}
+foreach($r in $selected){
+ $key=$r.occurred_on+'|'+$r.evidence_id
+ $keys+= $key
+ $byKey[$key]=$r
+}
+[Array]::Sort($keys,[StringComparer]::Ordinal)
+$selected=@(foreach($key in $keys){$byKey[$key]})
 $records=@(foreach($r in $selected){
  @{evidence_id=$r.evidence_id;occurred_on=$r.occurred_on;actor=$r.actor;verb=$r.verb;activity=$r.activity;citation=@{source_id=$r.source_id;locator=$r.locator}}
 })
