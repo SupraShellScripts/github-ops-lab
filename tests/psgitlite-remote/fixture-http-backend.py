@@ -53,6 +53,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         body = self.rfile.read(length)
+        # One-shot synthetic fault controls owned by the disposable test root.
+        # No client-provided filesystem paths or arbitrary command execution.
+        readback_fault = root / ".fail-next-upload-advertisement"
+        if self.command == "GET" and uri.query == "service=git-upload-pack" and readback_fault.is_file():
+            readback_fault.unlink()
+            self.send_error(503)
+            return
+        race_fault = root / ".race-next-fetch"
+        if self.command == "POST" and suffix == "git-upload-pack" and race_fault.is_file():
+            race_fault.unlink()
+            raced = root.parent / (uri.path.split("/")[1] + "-raced")
+            raced.mkdir()
+            (raced / "sentinel.txt").write_text("competing workspace", encoding="ascii")
         env = os.environ.copy()
         env.update({
             "GIT_PROJECT_ROOT": str(root),
