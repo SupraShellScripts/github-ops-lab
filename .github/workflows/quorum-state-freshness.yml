@@ -1,0 +1,196 @@
+name: Native quorum freshness and partition donor
+on:
+  push:
+    branches: [experiment/quorum-state-freshness-20261204]
+    paths: [.github/workflows/quorum-state-freshness.yml]
+permissions: {}
+jobs:
+  quorum:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            digest: cf9cfe91a4856cb90eed9c99e6aee4b708db2c7888b88a6f116281f04b0ea693
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            digest: 438f56a700d17ce761510a3e63e6fa5c1d587b2dd4d7a22c179c09a649366760
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      ARCH: ${{ matrix.arch }}
+      DIGEST: ${{ matrix.digest }}
+    steps:
+      - name: Exercise actual Raft quorum with isolated network namespaces
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          umask 077
+          d=$(mktemp -d ./quorum-freshness.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          asset="etcd-v3.6.8-linux-$ARCH.tar.gz"
+          curl -fsSL --retry 2 --max-time 120 "https://github.com/etcd-io/etcd/releases/download/v3.6.8/$asset" -o "$asset"
+          printf '%s  %s\n' "$DIGEST" "$asset" | sha256sum -c -
+          mkdir image
+          tar -xzf "$asset" --strip-components=1 -C image "etcd-v3.6.8-linux-$ARCH/etcd" "etcd-v3.6.8-linux-$ARCH/etcdctl"
+          chmod 755 image/etcd image/etcdctl
+          image/etcd --version
+          cat > image/Dockerfile <<'EOF'
+          FROM scratch
+          COPY etcd /etcd
+          COPY etcdctl /etcdctl
+          ENTRYPOINT ["/etcd"]
+          EOF
+          python3 - <<'PY'
+          import base64,json,os,pathlib,platform,random,secrets,subprocess,time
+          root=pathlib.Path.cwd()
+          prefix="rdte-quorum-"+secrets.token_hex(4)
+          image=prefix+":trial"
+          def emit(**kw): print(json.dumps(kw,sort_keys=True),flush=True)
+          def call(*args,check=True,timeout=30):
+              r=subprocess.run(list(map(str,args)),capture_output=True,text=True,timeout=timeout)
+              if check and r.returncode: raise RuntimeError(str(args[:3])+" rc="+str(r.returncode)+" "+r.stderr[-1000:])
+              return r
+          def docker(*args,**kw): return call("docker",*args,**kw)
+          def wait(f,label,seconds=35):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  result=f()
+                  if result is not None:return result
+                  time.sleep(.25)
+              raise RuntimeError("timeout: "+label)
+          def openssl(*args):return call("openssl",*args)
+          def keys(base,names,ips):
+              base.mkdir()
+              ca=base/"ca.pem";key=base/"ca.key"
+              openssl("req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1","-nodes","-days","1","-subj","/CN=Synthetic Quorum CA","-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=critical,keyCertSign,cRLSign","-keyout",key,"-out",ca)
+              for name,ip in zip(names,ips):
+                  node=base/name;node.mkdir();(node/"data").mkdir();c=node/"certs";c.mkdir()
+                  openssl("req","-new","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1","-nodes","-subj","/CN="+name,"-keyout",c/"key.pem","-out",c/"request.pem")
+                  ext=c/"ext.cnf";ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyAgreement\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=IP:127.0.0.1,IP:"+ip+"\n")
+                  openssl("x509","-req","-in",c/"request.pem","-CA",ca,"-CAkey",key,"-CAcreateserial","-days","1","-extfile",ext,"-out",c/"cert.pem")
+                  (c/"ca.pem").write_bytes(ca.read_bytes())
+                  assert (c/"key.pem").stat().st_mode & 0o077==0
+                  (c/"request.pem").unlink();ext.unlink()
+              key.unlink()
+          def ctl(name,*args,cert=True,check=True,command_timeout="3s"):
+              flags=["--endpoints=https://127.0.0.1:2379","--cacert=/certs/ca.pem","--dial-timeout=2s","--command-timeout="+command_timeout]
+              if cert:flags+=["--cert=/certs/cert.pem","--key=/certs/key.pem"]
+              return docker("exec",name,"/etcdctl",*flags,*args,check=check,timeout=12)
+          def state(name,consistency="l",check=True):
+              r=ctl(name,"-w","json","get","/fixture/grant","--consistency="+consistency,check=check)
+              if r.returncode:return None,r
+              d=json.loads(r.stdout);kv=d.get("kvs",[])
+              if not kv:return None,r
+              assert len(kv)==1
+              return (base64.b64decode(kv[0]["value"]).decode(),int(kv[0]["mod_revision"])),r
+          def status(name):
+              r=ctl(name,"-w","json","endpoint","status",check=False)
+              if r.returncode:return None
+              return json.loads(r.stdout)[0]["Status"]
+          def resource(name):
+              r=docker("stats","--no-stream","--format","{{json .}}",name,timeout=15)
+              s=json.loads(r.stdout)
+              return {k:s[k] for k in ("CPUPerc","MemUsage","NetIO","PIDs")}
+          count=0
+          def check(block,name,condition,**fields):
+              global count
+              emit(kind="case",block=block,name=name,passed=bool(condition),**fields)
+              assert condition,name
+              count+=1
+          def block_run(block):
+              names=[prefix+"-"+str(block)+"-"+x for x in "abc"]
+              ips=["172.29.194."+str(x) for x in (11,12,13)]
+              net=prefix+"-net-"+str(block);base=root/("block-"+str(block))
+              created=[];network=False
+              try:
+                  keys(base,names,ips)
+                  docker("network","create","--internal","--subnet","172.29.194.0/24",net);network=True
+                  cluster=",".join(n+"=https://"+ip+":2380" for n,ip in zip(names,ips))
+                  for n,ip in zip(names,ips):
+                      node=base/n
+                      docker("run","-d","--name",n,"--network",net,"--ip",ip,"--user",str(os.getuid())+":"+str(os.getgid()),
+                             "--read-only","--cap-drop","ALL","--security-opt","no-new-privileges","--memory","384m","--pids-limit","128",
+                             "-v",str(node/"data")+":/state","-v",str(node/"certs")+":/certs:ro",image,
+                             "--name",n,"--data-dir=/state","--listen-peer-urls=https://0.0.0.0:2380",
+                             "--initial-advertise-peer-urls=https://"+ip+":2380","--listen-client-urls=https://0.0.0.0:2379",
+                             "--advertise-client-urls=https://"+ip+":2379","--initial-cluster",cluster,"--initial-cluster-token",prefix+"-"+str(block),
+                             "--initial-cluster-state=new","--cert-file=/certs/cert.pem","--key-file=/certs/key.pem",
+                             "--trusted-ca-file=/certs/ca.pem","--client-cert-auth=true","--peer-cert-file=/certs/cert.pem","--peer-key-file=/certs/key.pem",
+                             "--peer-trusted-ca-file=/certs/ca.pem","--peer-client-cert-auth=true","--log-level=error")
+                      created.append(n)
+                  def healthy():
+                      states=[status(n) for n in names]
+                      if any(s is None for s in states):return None
+                      ids={int(s["header"]["member_id"]) for s in states}
+                      leaders={int(s["leader"]) for s in states}
+                      if len(ids)==3 and len(leaders)==1 and 0 not in leaders:return states
+                  initial=wait(healthy,"three-member quorum")
+                  check(block,"three-native-members-agree",len(initial)==3)
+                  no_cert=ctl(names[0],"get","/fixture/grant",cert=False,check=False)
+                  check(block,"no-client-certificate-denied",no_cert.returncode!=0 and not no_cert.stdout)
+                  ctl(names[0],"put","/fixture/grant","active")
+                  active=wait(lambda: (v if v and v[0]=="active" else None) if (v:=state(names[0],check=False)[0]) else None,"active commit")
+                  check(block,"initial-linearizable-active",active[0]=="active",revision=active[1])
+                  def all_active():
+                      values=[state(n,"s",False)[0] for n in names]
+                      return values if all(v==active for v in values) else None
+                  wait(all_active,"all replicas applied active")
+                  leader=int(initial[0]["leader"])
+                  follower_indexes=[i for i,s in enumerate(initial) if int(s["header"]["member_id"])!=leader]
+                  index=random.Random("minority:"+platform.machine()+":"+str(block)).choice(follower_indexes)
+                  minority=names[index];majority=[n for n in names if n!=minority]
+                  docker("network","disconnect",net,minority)
+                  attached=json.loads(docker("inspect",minority).stdout)[0]["NetworkSettings"]["Networks"]
+                  check(block,"actual-minority-disconnected",net not in attached)
+                  ctl(majority[0],"put","/fixture/grant","revoked")
+                  revoked=state(majority[1])[0]
+                  check(block,"majority-commits-revocation",revoked is not None and revoked[0]=="revoked" and revoked[1]>active[1],revision=revoked[1])
+                  stale,_=state(minority,"s")
+                  check(block,"minority-serializable-stale-unsafe-control",stale==active,value=stale[0],revision=stale[1])
+                  before=time.monotonic()
+                  linear,lr=state(minority,"l",False)
+                  elapsed=round((time.monotonic()-before)*1000,3)
+                  check(block,"minority-linearizable-read-fails-closed",linear is None and lr.returncode!=0 and not lr.stdout,elapsed_ms=elapsed)
+                  current,_=state(majority[0],"l")
+                  check(block,"majority-linearizable-revocation",current==revoked,revision=current[1])
+                  # A timed-out read is not a negative authorization assertion.
+                  for n in majority:emit(kind="resource",block=block,node=names.index(n),sample=resource(n))
+                  docker("network","connect","--ip",ips[index],net,minority)
+                  check(block,"actual-minority-reconnected",net in json.loads(docker("inspect",minority).stdout)[0]["NetworkSettings"]["Networks"])
+                  def healed():
+                      v,_=state(minority,"l",False)
+                      s,_=state(minority,"s",False)
+                      return v if v==revoked and s==revoked else None
+                  current=wait(healed,"minority catchup",45)
+                  check(block,"healed-minority-current",current==revoked,revision=current[1])
+                  for n in majority:docker("network","disconnect",net,n)
+                  v,r=state(minority,"l",False)
+                  check(block,"lost-quorum-linearizable-unavailable",v is None and r.returncode!=0 and not r.stdout)
+                  v,_=state(minority,"s")
+                  check(block,"lost-quorum-serializable-only-cached",v==revoked,revision=v[1])
+              except BaseException:
+                  for n in created:
+                      r=docker("logs","--tail","4",n,check=False)
+                      emit(kind="diagnostic",node=names.index(n),exit=r.returncode,tail=r.stderr[-700:])
+                  raise
+              finally:
+                  for n in reversed(created):docker("rm","-f",n,check=False)
+                  if network:docker("network","rm",net)
+                  assert all(docker("inspect",n,check=False).returncode!=0 for n in names)
+                  assert docker("network","inspect",net,check=False).returncode!=0
+                  emit(kind="block_cleanup",block=block,passed=True)
+          emit(kind="environment",arch=platform.machine(),version="3.6.8",asset_digest=os.environ["DIGEST"])
+          try:
+              docker("build","--network","none","-t",image,root/"image",timeout=120)
+              for block in range(1,4):block_run(block)
+              assert count==36,count
+          finally:
+              docker("image","rm",image,check=False)
+              assert docker("image","inspect",image,check=False).returncode!=0
+              emit(kind="image_cleanup",passed=True)
+          emit(kind="summary",checks=count,blocks=3,passed=True)
+          PY
