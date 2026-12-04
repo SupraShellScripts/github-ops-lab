@@ -1,0 +1,153 @@
+name: Native Besu QBFT identity registry lifecycle
+on:
+  push:
+    branches: [experiment/besu-qbft-identity-20261204]
+    paths: [.github/workflows/besu-qbft-identity.yml]
+permissions: {}
+jobs:
+  qbft:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      npm_config_audit: "false"
+      npm_config_fund: "false"
+    steps:
+      - name: Execute stock Besu and exact upstream registry in private disposable network
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d ./besu-native.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          curl -fsSL --retry 2 --max-time 180 https://github.com/besu-eth/besu/releases/download/26.11.3/besu-26.11.3.tar.gz -o besu.tgz
+          printf '%s  %s\n' b72566db39eff87362e850bc7e51192acbfccd4b82d25134e732c02d475977ed besu.tgz | sha256sum -c -
+          tar -xzf besu.tgz
+          export BESU_HOME="$(find "$PWD" -type f -path '*/bin/besu' -printf '%h\n' | head -1 | xargs dirname)"
+          test -x "$BESU_HOME/bin/besu"
+          chmod -R a+rX "$BESU_HOME"
+          docker pull eclipse-temurin:25-jre
+          export JRE_IMAGE="$(docker image inspect eclipse-temurin:25-jre --format '{{index .RepoDigests 0}}')"
+          test -n "$JRE_IMAGE"
+          docker run --rm --network none --mount "type=bind,src=$BESU_HOME,dst=/besu,readonly" "$JRE_IMAGE" /besu/bin/besu --version
+          printf '{"name":"synthetic-besu-fixture","version":"1.0.0","private":true}\n' > package.json
+          npm install --ignore-scripts --save-exact ethers@6.13.5 solc@0.8.29
+          sha256sum package-lock.json
+          git init -q donor
+          git -C donor fetch --depth=1 https://github.com/uport-project/ethr-did-registry.git 3a5d39387912ca6be946cb95864877f2bda8e0e1
+          git -C donor checkout -q --detach FETCH_HEAD
+          test "$(git -C donor rev-parse HEAD)" = 3a5d39387912ca6be946cb95864877f2bda8e0e1
+          test "$(git -C donor hash-object contracts/EthereumDIDRegistry.sol)" = 4921506304fec1e6bc0094b72b8f4c73243fcf7b
+          cat > probe.js <<'JS'
+          const fs=require("fs"),path=require("path"),cp=require("child_process"),E=require("ethers"),solc=require("solc"),assert=require("node:assert/strict");
+          const root=process.cwd(),release=process.env.BESU_HOME,image=process.env.JRE_IMAGE;
+          const prefix="rdte-besu-"+process.pid,p2p=prefix+"-peer",mgmt=prefix+"-rpc",sub="172.29.193.",admin="172.29.194.";
+          const names=[],networks=[],nodes=[];
+          const chainId=47777;
+          const owner=E.Wallet.createRandom(),delegate=E.Wallet.createRandom(),other=E.Wallet.createRandom();
+          const scope=E.encodeBytes32String("fixture-read");
+          const source=fs.readFileSync("donor/contracts/EthereumDIDRegistry.sol","utf8");
+          const compiled=JSON.parse(solc.compile(JSON.stringify({language:"Solidity",sources:{"Registry.sol":{content:source}},settings:{optimizer:{enabled:true,runs:200},evmVersion:"paris",outputSelection:{"*":{"*":["abi","evm.bytecode.object"]}}}})));
+          const errors=(compiled.errors||[]).filter(x=>x.severity==="error");assert.equal(errors.length,0);
+          const art=compiled.contracts["Registry.sol"].EthereumDIDRegistry,iface=new E.Interface(art.abi);
+          let checks=0,contract;
+          const emit=x=>console.log(JSON.stringify(x));
+          function check(name,ok,extra={}){emit({kind:"case",name,passed:!!ok,...extra});assert.ok(ok,name);checks++}
+          function docker(args,allow=false){const r=cp.spawnSync("docker",args,{encoding:"utf8",timeout:120000,maxBuffer:2**21});if(!allow&&r.status!==0)throw Error("docker "+args[0]+": "+(r.stderr||r.error?.message||"").slice(-1600));return r}
+          function put(file,data){fs.writeFileSync(file,typeof data==="string"?data:JSON.stringify(data),{mode:0o600})}
+          function hex(n){return "0x"+BigInt(n).toString(16)}
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function rpc(i,method,params=[]){
+            const r=await fetch("http://"+admin+(i+11)+":8545",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params}),signal:AbortSignal.timeout(3000)});
+            assert.ok(r.ok,"RPC status "+r.status);
+            const x=await r.json();if(x.error)throw Error("RPC "+method+": "+x.error.code+" "+x.error.message);return x.result;
+          }
+          async function poll(fn,description,seconds=50){
+            const end=Date.now()+seconds*1000;let last;
+            while(Date.now()<end){try{let v=await fn();if(v!==false&&v!==null&&v!==undefined)return v}catch(e){last=e.message}await sleep(600)}
+            throw Error("timeout "+description+" "+(last||""));
+          }
+          const height=async i=>Number(await rpc(i,"eth_blockNumber"));
+          async function tx(wallet,i,data,to=null){
+            const nonce=Number(await rpc(i,"eth_getTransactionCount",[wallet.address,"pending"]));
+            const raw=await wallet.signTransaction({type:0,chainId,nonce,gasPrice:0,gasLimit:8000000,to,data,value:0});
+            return await rpc(i,"eth_sendRawTransaction",[raw]);
+          }
+          async function receipt(i,hash){return poll(()=>rpc(i,"eth_getTransactionReceipt",[hash]),"receipt",45)}
+          async function valid(i,tag="latest"){const raw=await rpc(i,"eth_call",[{to:contract,data:iface.encodeFunctionData("validDelegate",[owner.address,scope,delegate.address])},tag]);return iface.decodeFunctionResult("validDelegate",raw)[0]}
+          async function agree(ids,expected){
+            await poll(async()=>{for(const i of ids){if((await valid(i))!==expected)return null}return true},"state agreement",45)
+          }
+          function disconnect(i){docker(["network","disconnect",p2p,nodes[i].name])}
+          function reconnect(i){docker(["network","connect","--ip",sub+(i+11),p2p,nodes[i].name])}
+          async function main(){
+            emit({kind:"environment",arch:process.arch,besu:"26.11.3",jre_image:image,node:process.version});
+            for(const [name,cidr] of [[p2p,sub+"0/24"],[mgmt,admin+"0/24"]]){
+              networks.push(name);docker(["network","create","--internal","--subnet",cidr,name])
+            }
+            for(let i=0;i<4;i++){const wallet=E.Wallet.createRandom(),dir=path.join(root,"node"+i);fs.mkdirSync(dir,{mode:0o700});const pub=E.SigningKey.computePublicKey(wallet.privateKey,false).slice(4);
+              const name=prefix+"-"+i;nodes.push({dir,name,address:wallet.address,enode:"enode://"+pub+"@"+sub+(i+11)+":30303"});put(path.join(dir,"key"),wallet.privateKey.slice(2))}
+            const extraData=E.encodeRlp(["0x"+"00".repeat(32),nodes.map(n=>n.address),"0x","0x",[]]);
+            const alloc=Object.fromEntries([owner,other,delegate].map(w=>[w.address,{balance:"1000000000000000000000000"}]));
+            const genesis={config:{chainId,homesteadBlock:0,eip150Block:0,eip155Block:0,eip158Block:0,byzantiumBlock:0,constantinopleBlock:0,constantinoplefixBlock:0,istanbulBlock:0,berlinBlock:0,londonBlock:0,zeroBaseFee:true,qbft:{blockperiodseconds:1,epochlength:30000,requesttimeoutseconds:4}},nonce:"0x0",timestamp:"0x0",extraData,gasLimit:"0x1c9c380",difficulty:"0x1",mixHash:"0x63746963616c2062797a616e74696e65206661756c7420746f6c6572616e6365",coinbase:E.ZeroAddress,alloc};
+            for(let i=0;i<4;i++){
+              const n=nodes[i];put(path.join(n.dir,"genesis.json"),genesis);
+              put(path.join(n.dir,"static-nodes.json"),nodes.filter((_,j)=>j!==i).map(x=>x.enode));
+              put(path.join(n.dir,"permissions_config.toml"),"nodes-allowlist=["+nodes.map(x=>JSON.stringify(x.enode)).join(",")+"]\n");
+              names.push(n.name);
+              docker(["create","--name",n.name,"--network",p2p,"--ip",sub+(i+11),"--user",process.getuid()+":"+process.getgid(),"--cap-drop","ALL","--security-opt","no-new-privileges","--memory","1400m","--env","JAVA_OPTS=-Xms128m -Xmx640m -XX:ActiveProcessorCount=2","--mount","type=bind,src="+release+",dst=/besu,readonly","--mount","type=bind,src="+n.dir+",dst=/state",image,"/besu/bin/besu",
+                "--data-path=/state/data","--genesis-file=/state/genesis.json","--node-private-key-file=/state/key","--network-id="+chainId,"--p2p-host="+sub+(i+11),"--p2p-port=30303","--nat-method=NONE","--discovery-enabled=false","--static-nodes-file=/state/static-nodes.json","--permissions-nodes-config-file-enabled=true","--permissions-nodes-config-file=/state/permissions_config.toml","--rpc-http-enabled=true","--rpc-http-host=0.0.0.0","--rpc-http-port=8545","--rpc-http-api=ETH,NET,WEB3,QBFT,PERM","--host-allowlist=*","--min-gas-price=0","--sync-mode=FULL","--logging=WARN"]);
+              docker(["network","connect","--ip",admin+(i+11),mgmt,n.name])
+            }
+            for(const n of nodes)docker(["start",n.name]);
+            await poll(async()=>{for(let i=0;i<4;i++){if(Number(await rpc(i,"eth_chainId"))!==chainId||(await height(i))<2)return null}return true},"four-node genesis/blocks",100);
+            const expected=nodes.map(n=>n.address.toLowerCase()).sort();
+            for(let i=0;i<4;i++){const v=(await rpc(i,"qbft_getValidatorsByBlockNumber",["latest"])).map(s=>s.toLowerCase()).sort();assert.deepEqual(v,expected)}
+            check("four-native-qbft-validators",true);
+            const permitted=await rpc(0,"perm_getNodesAllowlist",[]);
+            check("native-node-allowlist-configured",Array.isArray(permitted)&&permitted.length===4);
+            const gh=await tx(owner,0,"0x"+art.evm.bytecode.object),gr=await receipt(0,gh);assert.equal(Number(gr.status),1);contract=gr.contractAddress;
+            await poll(async()=>{for(let i=0;i<4;i++)if((await rpc(i,"eth_getCode",[contract,"latest"]))==="0x")return null;return true},"registry replicated");
+            check("exact-erc1056-deployed-and-replicated",true,{gas:Number(gr.gasUsed)});
+            const data=iface.encodeFunctionData("addDelegate",[owner.address,scope,delegate.address,3600]);
+            const bad=await tx(other,0,data),badRec=await receipt(0,bad);check("unauthorized-transition-denied",Number(badRec.status)===0);
+            const h=await tx(owner,0,data),r=await receipt(0,h);assert.equal(Number(r.status),1);await agree([0,1,2,3],true);
+            const grantedBlock=r.blockNumber;
+            check("committed-grant-all-validators",true,{height:Number(grantedBlock),gas:Number(r.gasUsed)});
+            disconnect(3);await sleep(1500);
+            const before=await height(3);
+            const revoke=await tx(owner,0,iface.encodeFunctionData("revokeDelegate",[owner.address,scope,delegate.address])),rr=await receipt(0,revoke);assert.equal(Number(rr.status),1);
+            await agree([0,1,2],false);const after=await height(3);
+            check("majority-commits-revoke",Number(rr.blockNumber)>before,{height:Number(rr.blockNumber),gas:Number(rr.gasUsed)});
+            check("isolated-node-stale-valid-grant-unsafe-control",await valid(3)&&after<Number(rr.blockNumber),{isolated_height:after,majority_height:Number(rr.blockNumber)});
+            check("historical-state-still-valid-unsafe-control",await valid(0,grantedBlock));
+            reconnect(3);await agree([0,1,2,3],false);
+            check("healed-validator-observes-revocation",(await height(3))>=Number(rr.blockNumber));
+            disconnect(2);disconnect(3);await sleep(2000);
+            const stoppedAt=await height(0);await sleep(6000);const stoppedAfter=await height(0);
+            check("two-of-four-no-new-blocks-bounded",stoppedAfter===stoppedAt,{height:stoppedAt,seconds:6});
+            reconnect(2);reconnect(3);await poll(async()=>{for(let i=0;i<4;i++)if(await height(i)<=stoppedAfter)return null;return true},"quorum resumes",60);
+            check("quorum-restored-block-production",true);
+            await agree([0,1,2,3],false);check("revocation-survives-partition-heal",true);
+            emit({kind:"summary",checks,passed:true});
+          }
+          async function run(){
+            let failure;
+            try{await main()}catch(e){failure=e;console.error(String(e.message));for(const n of nodes){let x=docker(["logs","--tail","18",n.name],true);if(x.status===0)console.error("NODE "+n.name+" "+(x.stdout+x.stderr).slice(-1800))}}
+            finally{
+              for(const n of names.reverse())docker(["rm","-f",n],true);
+              for(const n of networks.reverse())docker(["network","rm",n],true);
+              const clean=names.every(n=>docker(["container","inspect",n],true).status!==0)&&networks.every(n=>docker(["network","inspect",n],true).status!==0);
+              emit({kind:"owned_cleanup",containers:names.length,networks:networks.length,passed:clean});
+              assert.ok(clean,"owned cleanup failed");
+            }
+            if(failure)throw failure;
+          }
+          run().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          node probe.js
