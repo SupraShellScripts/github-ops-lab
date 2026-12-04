@@ -1,0 +1,260 @@
+name: Three-node federation partition and revocation
+on:
+  push:
+    branches: [experiment/federation-three-node-20261204]
+    paths: [.github/workflows/federation-three-node.yml]
+permissions: {}
+jobs:
+  federation:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      GO111MODULE: "off"
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Run isolated synthetic authority nodes
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./federation-three.XXXXXX)
+          trap 'cd ..; sudo rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          go version
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          cat > probe.go <<'GO'
+          package main
+          import (
+           "bytes";"crypto/ecdsa";"crypto/elliptic";"crypto/rand";"crypto/sha256";"crypto/tls";"crypto/x509";"crypto/x509/pkix";"encoding/hex";"encoding/json";"encoding/pem";"fmt";"io";"math/big";"net";"net/http";"os";"path/filepath";"regexp";"sync";"syscall";"time"
+          )
+          const dir="/state"
+          var safe=regexp.MustCompile("^[a-z0-9-]{1,48}$")
+          func must(e error){if e!=nil{panic(e)}}
+          func valid(s string){if !safe.MatchString(s){panic("bad identifier")}}
+          func p(s string)string{return filepath.Join(dir,s)}
+          func read(s string)[]byte{b,e:=os.ReadFile(p(s));must(e);return b}
+          func pemder(s string)[]byte{b,_:=pem.Decode(read(s));if b==nil{panic("bad pem")};return b.Bytes}
+          func key(s string)*ecdsa.PrivateKey{k,e:=x509.ParseECPrivateKey(pemder(s));must(e);return k}
+          func cert(s string)*x509.Certificate{c,e:=x509.ParseCertificate(pemder(s));must(e);return c}
+          func pubkey()*ecdsa.PrivateKey{k,e:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);must(e);return k}
+          func serial()*big.Int{n,e:=rand.Int(rand.Reader,new(big.Int).Lsh(big.NewInt(1),120));must(e);if n.Sign()==0{return big.NewInt(1)};return n}
+          func pembytes(typ string,b []byte)[]byte{return pem.EncodeToMemory(&pem.Block{Type:typ,Bytes:b})}
+          func exclusive(s string,b []byte){f,e:=os.OpenFile(p(s),os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600);must(e);_,e=f.Write(b);must(e);must(f.Sync());must(f.Close());syncdir()}
+          func syncdir(){f,e:=os.Open(dir);must(e);must(f.Sync());must(f.Close())}
+          func atomic(s string,b []byte){f,e:=os.CreateTemp(dir,".tmp-");must(e);defer os.Remove(f.Name());_,e=f.Write(b);must(e);must(f.Sync());must(f.Close());must(os.Rename(f.Name(),p(s)));syncdir()}
+          func savekey(s string,k *ecdsa.PrivateKey){d,e:=x509.MarshalECPrivateKey(k);must(e);exclusive(s,pembytes("EC PRIVATE KEY",d))}
+          func printJSON(v any){b,e:=json.Marshal(v);must(e);fmt.Println(string(b))}
+          func stdin()[]byte{b,e:=io.ReadAll(io.LimitReader(os.Stdin,32769));must(e);if len(b)>32768{panic("input limit")};return b}
+          func fp(c *x509.Certificate)string{s:=sha256.Sum256(c.Raw);return hex.EncodeToString(s[:])}
+          func newLeaf(name string,server bool)*x509.Certificate{
+           t:=&x509.Certificate{SerialNumber:serial(),Subject:pkix.Name{CommonName:name},NotBefore:time.Now().Add(-time.Minute),NotAfter:time.Now().Add(20*time.Minute),KeyUsage:x509.KeyUsageDigitalSignature,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},BasicConstraintsValid:true}
+           if server{t.DNSNames=[]string{name};t.ExtKeyUsage=[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+           return t
+          }
+          type Grant struct{Peer, Label string;Active bool;Expires int64}
+          type Request struct{Audience,Generation,Resource,Intent,Payload string}
+          type Receipt struct{Request Request;ID string}
+          type State struct{Node string;Grants map[string]Grant;Receipts map[string]Receipt}
+          var mu sync.Mutex
+          func withState(f func(*State)bool){
+           mu.Lock();defer mu.Unlock()
+           l,e:=os.OpenFile(p("state.lock"),os.O_CREATE|os.O_RDWR,0600);must(e);defer l.Close()
+           must(syscall.Flock(int(l.Fd()),syscall.LOCK_EX));defer syscall.Flock(int(l.Fd()),syscall.LOCK_UN)
+           var s State;must(json.Unmarshal(read("state.json"),&s))
+           if f(&s){b,e:=json.Marshal(s);must(e);atomic("state.json",b)}
+          }
+          func initNode(name string){
+           if _,e:=os.Stat(p("state.json"));e==nil{withState(func(s *State)bool{if s.Node!=name{panic("node mismatch")};return false});return}
+           k:=pubkey();t:=&x509.Certificate{SerialNumber:serial(),Subject:pkix.Name{CommonName:"fixture-"+name},NotBefore:time.Now().Add(-time.Minute),NotAfter:time.Now().Add(time.Hour),IsCA:true,BasicConstraintsValid:true,KeyUsage:x509.KeyUsageCertSign|x509.KeyUsageCRLSign}
+           d,e:=x509.CreateCertificate(rand.Reader,t,t,&k.PublicKey,k);must(e);savekey("ca.key",k);exclusive("ca.pem",pembytes("CERTIFICATE",d))
+           sk:=pubkey();d,e=x509.CreateCertificate(rand.Reader,newLeaf(name,true),cert("ca.pem"),&sk.PublicKey,k);must(e);savekey("server.key",sk);exclusive("server.pem",pembytes("CERTIFICATE",d))
+           b,e:=json.Marshal(State{name,map[string]Grant{},map[string]Receipt{}});must(e);exclusive("state.json",b)
+          }
+          func pool(b []byte)*x509.CertPool{r:=x509.NewCertPool();if !r.AppendCertsFromPEM(b){panic("bad trust")};return r}
+          func serve(name string){
+           initNode(name)
+           pair,e:=tls.LoadX509KeyPair(p("server.pem"),p("server.key"));must(e)
+           s:=&http.Server{Addr:":18443",ReadHeaderTimeout:2*time.Second,ReadTimeout:4*time.Second,WriteTimeout:4*time.Second,TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12,Certificates:[]tls.Certificate{pair},ClientAuth:tls.RequireAndVerifyClientCert,ClientCAs:pool(read("ca.pem"))},
+           Handler:http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+            if r.Method!="POST"||r.URL.Path!="/command"||r.TLS==nil||len(r.TLS.VerifiedChains)==0{w.WriteHeader(400);return}
+            var q Request;d:=json.NewDecoder(http.MaxBytesReader(w,r.Body,2048));d.DisallowUnknownFields();var extra any
+            if d.Decode(&q)!=nil||d.Decode(&extra)!=io.EOF||!safe.MatchString(q.Intent)||len(q.Payload)>80{w.WriteHeader(400);return}
+            status:=403;body:=""
+            withState(func(s *State)bool{
+             g,ok:=s.Grants[fp(r.TLS.PeerCertificates[0])]
+             if !ok||!g.Active||g.Expires<=time.Now().Unix()||q.Audience!=s.Node||q.Generation!="g1"||q.Resource!="read-fixture"{return false}
+             id:=g.Peer+"/"+q.Intent
+             if old,ok:=s.Receipts[id];ok{if old.Request!=q{status=409;return false};status=200;body=old.ID;return false}
+             b:=make([]byte,16);_,e:=rand.Read(b);must(e);body=hex.EncodeToString(b);s.Receipts[id]=Receipt{q,body};status=200;return true
+            });w.WriteHeader(status);_,_=io.WriteString(w,body)
+           })}
+           ln,e:=net.Listen("tcp",s.Addr);must(e);fmt.Println("READY");must(s.ServeTLS(ln,"",""))
+          }
+          type Bundle struct{Cert,CA []byte}
+          func csr(label,peer string){valid(label);valid(peer);k:=pubkey();savekey(label+".key",k);d,e:=x509.CreateCertificateRequest(rand.Reader,&x509.CertificateRequest{Subject:pkix.Name{CommonName:peer}},k);must(e);fmt.Print(string(pembytes("CERTIFICATE REQUEST",d)))}
+          func issue(peer,label string){
+           valid(peer);valid(label);b,_:=pem.Decode(stdin());if b==nil||b.Type!="CERTIFICATE REQUEST"{panic("bad csr")};q,e:=x509.ParseCertificateRequest(b.Bytes);must(e);must(q.CheckSignature());if q.Subject.CommonName!=peer{panic("peer mismatch")}
+           if _,ok:=q.PublicKey.(*ecdsa.PublicKey);!ok{panic("unexpected key type")}
+           d,e:=x509.CreateCertificate(rand.Reader,newLeaf(peer,false),cert("ca.pem"),q.PublicKey,key("ca.key"));must(e);c,e:=x509.ParseCertificate(d);must(e)
+           withState(func(s *State)bool{for _,g:=range s.Grants{if g.Peer==peer&&g.Label==label{panic("duplicate grant label")}};s.Grants[fp(c)]=Grant{peer,label,true,time.Now().Add(15*time.Minute).Unix()};return true})
+           printJSON(Bundle{pembytes("CERTIFICATE",d),read("ca.pem")})
+          }
+          func install(label string){valid(label);var b Bundle;must(json.Unmarshal(stdin(),&b));_,e:=tls.X509KeyPair(b.Cert,read(label+".key"));must(e);pool(b.CA);exclusive(label+".pem",b.Cert);exclusive(label+".ca",b.CA)}
+          func use(target,label,intent,payload,trust string){
+           valid(target);valid(label);valid(intent);valid(trust)
+           pair,e:=tls.LoadX509KeyPair(p(label+".pem"),p(label+".key"));must(e)
+           tr:=&http.Transport{Proxy:nil,DisableKeepAlives:true,TLSClientConfig:&tls.Config{MinVersion:tls.VersionTLS12,RootCAs:pool(read(trust+".ca")),Certificates:[]tls.Certificate{pair}}};defer tr.CloseIdleConnections()
+           c:=&http.Client{Transport:tr,Timeout:3*time.Second};b,e:=json.Marshal(Request{target,"g1","read-fixture",intent,payload});must(e)
+           r,e:=c.Post("https://"+target+":18443/command","application/json",bytes.NewReader(b));if e!=nil{printJSON(map[string]any{"status":0,"receipt":""});return};defer r.Body.Close();out,e:=io.ReadAll(io.LimitReader(r.Body,128));must(e);printJSON(map[string]any{"status":r.StatusCode,"receipt":string(out)})
+          }
+          func main(){os.Umask(0077);a:=os.Args[1:];if len(a)<1{panic("usage")};switch a[0]{
+           case "serve":valid(a[1]);serve(a[1])
+           case "csr":csr(a[1],a[2])
+           case "issue":issue(a[1],a[2])
+           case "install":install(a[1])
+           case "public-ca":fmt.Print(string(read("ca.pem")))
+           case "trust":valid(a[1]);b:=stdin();pool(b);exclusive(a[1]+".ca",b)
+           case "use":use(a[1],a[2],a[3],a[4],a[5])
+           case "revoke":withState(func(s *State)bool{for k,g:=range s.Grants{if g.Peer==a[1]&&g.Label==a[2]&&g.Active{g.Active=false;s.Grants[k]=g;return true}};panic("grant missing")})
+           case "count":withState(func(s *State)bool{printJSON(map[string]any{"receipts":len(s.Receipts)});return false})
+           default:panic("unknown command")
+          }}
+          GO
+          gofmt -w probe.go
+          go vet probe.go
+          go build -trimpath -o probe probe.go
+          cat > Dockerfile <<'DOCKER'
+          FROM scratch
+          COPY probe /probe
+          USER 10001:10001
+          ENTRYPOINT ["/probe"]
+          DOCKER
+          printf '*\n!probe\n!Dockerfile\n' > .dockerignore
+          cat > experiment.py <<'PY'
+          import concurrent.futures,json,os,pathlib,random,subprocess,tempfile,time
+          
+          def emit(**v):print(json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a,check=True,inp=None,timeout=40):
+              p=subprocess.run(a,input=inp,capture_output=True,timeout=timeout)
+              if check and p.returncode:raise RuntimeError(f'{a[0]} {a[1]} failed exit {p.returncode}: {p.stderr[-900:].decode(errors="replace")}')
+              return p
+          def docker(*a,**kw):return cmd('docker',*a,**kw)
+          def inspect(c):return json.loads(docker('inspect',c).stdout)[0]
+          def trial(root,image,block):
+              tag=f"fed-{os.environ['GITHUB_RUN_ID']}-{block}";net=tag+'-net';owned=[];nodes={};dirs={};passed=0
+              def check(name,condition,**obs):
+                  nonlocal passed
+                  emit(kind='case',block=block,name=name,pass_=bool(condition),**obs)
+                  assert condition,name
+                  passed+=1
+              def create(name):
+                  uid=str(10001+ord(name)-ord('a'))
+                  c=docker('create','--name',tag+'-'+name,'--network',net,'--network-alias',name,'--user',uid+':'+uid,
+                           '--read-only','--cap-drop','ALL','--security-opt','no-new-privileges:true','--memory','512m','--pids-limit','256',
+                           '--env','GOMAXPROCS=2','--mount',f'type=bind,src={dirs[name]},dst=/state',image,'serve',name).stdout.decode().strip()
+                  owned.append(c);nodes[name]=c
+                  i=inspect(c)
+                  assert i['Config']['User']==uid+':'+uid and i['HostConfig']['ReadonlyRootfs'] and not i['HostConfig']['Privileged'] and not i['HostConfig']['PortBindings']
+                  assert len(i['Mounts'])==1 and i['Mounts'][0]['Source']==str(dirs[name])
+                  docker('start',c)
+                  for _ in range(60):
+                      if b'READY' in docker('logs',c).stdout:return c
+                      assert inspect(c)['State']['Running']
+                      time.sleep(.1)
+                  raise RuntimeError('start timeout')
+              def execute(n,*a,inp=None):return docker('exec','-i',nodes[n],'/probe',*a,inp=inp).stdout
+              def enroll(src,dst,label):
+                  public=execute(src,'csr',label,src)
+                  assert b'PRIVATE KEY' not in public and b'CERTIFICATE REQUEST' in public
+                  signed=execute(dst,'issue',src,label,inp=public)
+                  assert set(json.loads(signed))=={'Cert','CA'}
+                  execute(src,'install',label,inp=signed)
+              def use(src,dst,label,intent='one',payload='same',trust=None):
+                  return json.loads(execute(src,'use',dst,label,intent,payload,trust or label))
+              def count(n):return json.loads(execute(n,'count'))['receipts']
+              def allowed(x):return x['status']==200 and len(x['receipt'])==32
+              try:
+                  docker('network','create','--internal',net)
+                  assert json.loads(docker('network','inspect',net).stdout)[0]['Internal']
+                  for name in ('a','b','c'):
+                      d=root/name;d.mkdir(mode=0o700);dirs[name]=d
+                      uid=str(10001+ord(name)-ord('a'));cmd('sudo','chown',uid+':'+uid,str(d))
+                      create(name)
+                  check('distinct-isolated-node-custody',len(set(nodes.values()))==3 and len(set(dirs.values()))==3)
+                  for src,dst,label in [('a','b','ab'),('b','a','ba'),('b','c','bc')]:enroll(src,dst,label)
+                  edges=[('a','b','ab'),('b','a','ba'),('b','c','bc')];random.Random(20261204+block).shuffle(edges);receipts={}
+                  for src,dst,label in edges:
+                      x=use(src,dst,label);check(label+'-initial',allowed(x) and count(dst)==1,status=x['status'],effects=count(dst));receipts[label]=x['receipt']
+                  execute('a','trust','c-public',inp=execute('c','public-ca'))
+                  x=use('a','c','ab',trust='c-public')
+                  check('no-transitive-edge',x['status']==0 and count('c')==1,status=x['status'])
+                  x=use('a','b','ab');check('same-intent',x['receipt']==receipts['ab'] and count('b')==1,status=x['status'])
+                  x=use('a','b','ab',payload='changed');check('changed-intent-conflict',x['status']==409 and count('b')==1,status=x['status'])
+                  # Concurrent distinct TLS connections to the same destination-local intent.
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex: results=list(ex.map(lambda _:use('a','b','ab','parallel'),range(8)))
+                  check('eight-concurrent-replays',all(allowed(x) for x in results) and len({x['receipt'] for x in results})==1 and count('b')==2,effects=count('b'),clients=8)
+                  prior=results[0]['receipt']
+                  docker('network','disconnect',net,nodes['a'])
+                  x=use('a','b','ab','partition')
+                  check('partition-denies-route',x['status']==0 and count('b')==2,status=x['status'])
+                  x=use('b','c','bc');check('unrelated-edge-during-partition',x['receipt']==receipts['bc'] and count('c')==1,status=x['status'])
+                  execute('b','revoke','a','ab')
+                  check('receiver-revokes-while-partitioned',count('b')==2)
+                  docker('network','connect','--alias','a',net,nodes['a'])
+                  x=use('a','b','ab');check('revoked-after-reconnect',x['status']==403 and count('b')==2,status=x['status'])
+                  x=use('b','a','ba');check('reverse-edge-unaffected',x['receipt']==receipts['ba'] and count('a')==1,status=x['status'])
+                  enroll('a','b','ab-new')
+                  x=use('a','b','ab-new','parallel');check('rotation-preserves-receipt',x['receipt']==prior and count('b')==2,status=x['status'])
+                  x=use('a','b','ab-new','new');check('replacement-new-intent',allowed(x) and count('b')==3,status=x['status'],effects=count('b'));new=x['receipt']
+                  old=nodes['b'];docker('rm','-f',old);assert docker('inspect',old,check=False).returncode!=0
+                  replacement=create('b');check('receiver-recreated-new-container',replacement!=old)
+                  x=use('a','b','ab');check('revocation-durable-after-recreate',x['status']==403 and count('b')==3,status=x['status'])
+                  x=use('a','b','ab-new','new');check('receipt-durable-after-recreate',x['receipt']==new and count('b')==3,status=x['status'],effects=count('b'))
+                  x=use('b','c','bc');check('outbound-key-durable-after-recreate',x['receipt']==receipts['bc'] and count('c')==1,status=x['status'])
+                  # Inspect only file existence and permissions, never key contents.
+                  for n in ('a','b','c'):
+                      uid=10001+ord(n)-ord('a')
+                      own=cmd('sudo','stat','-c','%u:%a',str(dirs[n]/'ca.key')).stdout.decode().strip()
+                      assert own==f'{uid}:600'
+                  for src,dst,label in [('a','b','ab'),('b','a','ba'),('b','c','bc'),('a','b','ab-new')]:
+                      uid=10001+ord(src)-ord('a')
+                      assert cmd('sudo','stat','-c','%u:%a',str(dirs[src]/(label+'.key'))).stdout.decode().strip()==f'{uid}:600'
+                      assert cmd('sudo','test','-e',str(dirs[dst]/(label+'.key')),check=False).returncode==1
+                  check('private-keys-retained-only-at-origin',True)
+                  emit(kind='cell',block=block,controls=passed,pass_=True)
+              finally:
+                  for c in reversed(owned):docker('rm','-f',c,check=False)
+                  docker('network','rm',net,check=False)
+                  assert all(docker('inspect',c,check=False).returncode!=0 for c in owned)
+                  assert docker('network','inspect',net,check=False).returncode!=0
+                  for d in dirs.values():cmd('sudo','rm','-rf','--',str(d))
+                  assert not any(d.exists() for d in dirs.values())
+                  emit(kind='cleanup',block=block,pass_=True)
+          def main():
+              root=pathlib.Path.cwd();image='local/federation-three-node:'+os.environ['GITHUB_RUN_ID']
+              assert docker('image','inspect',image,check=False).returncode!=0
+              try:
+                  docker('build','--network','none','--tag',image,'.',timeout=120)
+                  i=json.loads(docker('image','inspect',image).stdout)[0]
+                  emit(kind='environment',arch=i['Architecture'],os=i['Os'],docker=docker('version','--format','{{.Server.Version}}').stdout.decode().strip(),blocks=3)
+                  for block in range(1,4):
+                      with tempfile.TemporaryDirectory(prefix=f'block-{block}-',dir=root) as tmp:trial(pathlib.Path(tmp),image,block)
+                  emit(kind='closeout',blocks=3,pass_=True)
+              finally:
+                  if docker('image','inspect',image,check=False).returncode==0:docker('image','rm',image)
+                  assert docker('image','inspect',image,check=False).returncode!=0
+                  print('IMAGE_CLEANUP=PASS',flush=True)
+          if __name__=='__main__':main()
+          PY
+          python -B experiment.py
