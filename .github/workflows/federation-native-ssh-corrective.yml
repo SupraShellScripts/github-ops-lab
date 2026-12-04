@@ -1,0 +1,122 @@
+name: Restricted SSH revocation freshness corrective trial
+on:
+  push:
+    branches: [experiment/federation-native-ssh-corrective-20261204]
+    paths: [.github/workflows/federation-native-ssh-corrective.yml]
+permissions: {}
+jobs:
+  restricted-ssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Actual restricted stock sshd certificate admission
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./ssh-doe.XXXXXX)
+          owned_runtime=0
+          cleanup() {
+            if [ "$owned_runtime" = 1 ]; then
+              sudo -n rmdir /run/sshd
+              test ! -e /run/sshd
+            fi
+            cd ..
+            rm -rf -- "$d"
+            test ! -e "$d"
+            echo SCRATCH_CLEANUP=PASS
+          }
+          trap cleanup EXIT
+          if [ ! -e /run/sshd ]; then
+            sudo -n install -d -o root -g root -m 0755 /run/sshd
+            owned_runtime=1
+          fi
+          test "$(stat -c '%u:%g:%a' /run/sshd)" = "0:0:755"
+          cd "$d"
+          ssh -V
+          test -x /usr/sbin/sshd
+          test "$(id -u)" != 0
+          cat > probe.py <<'PY'
+          import getpass,json,os,pathlib,random,socket,subprocess,tempfile,time
+          def emit(**v):print(json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a,check=True):
+              p=subprocess.run(a,capture_output=True,timeout=20)
+              if check and p.returncode:raise RuntimeError(f'{a[0]} {a[1]} exit={p.returncode}: '+p.stderr[-500:].decode(errors='replace'))
+              return p
+          def key(p):cmd('ssh-keygen','-q','-t','ed25519','-N','','-f',str(p))
+          def trial(root,block):
+              ca=root/'ca';host=root/'host';old=root/'old';replacement=root/'replacement'
+              for k in (ca,host,old,replacement):key(k)
+              for serial,k in ((1,old),(2,replacement)):
+                  cmd('ssh-keygen','-q','-s',str(ca),'-I',f'fixture-{serial}','-n','fixture-read','-V','-1m:+5m','-z',str(serial),str(k)+'.pub')
+              unrelated=root/'old.spec';unrelated.write_text('serial: 99\n')
+              revoked=root/'fresh.spec';revoked.write_text('serial: 1\n')
+              for s,k in ((unrelated,root/'old.krl'),(revoked,root/'fresh.krl')):
+                  cmd('ssh-keygen','-k','-f',str(k),'-s',str(ca)+'.pub',str(s))
+              active=root/'active.krl';active.write_bytes((root/'old.krl').read_bytes())
+              principals=root/'principals';principals.write_text('fixture-read\n')
+              user=getpass.getuser()
+              assert user not in ('root','')
+              with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+              known=root/'known';known.write_text(f'[127.0.0.1]:{port} '+pathlib.Path(str(host)+'.pub').read_text())
+              pid=root/'sshd.pid';cfg=root/'sshd.conf'
+              cfg.write_text(f'''Port {port}
+          ListenAddress 127.0.0.1
+          HostKey {host}
+          PidFile {pid}
+          UsePAM yes
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+          AuthenticationMethods publickey
+          AuthorizedKeysFile none
+          TrustedUserCAKeys {ca}.pub
+          AuthorizedPrincipalsFile {principals}
+          RevokedKeys {active}
+          AllowUsers {user}
+          PermitTTY no
+          DisableForwarding yes
+          PermitUserRC no
+          PermitUserEnvironment no
+          ForceCommand /bin/echo fixture-approved
+          LogLevel ERROR
+          ''')
+              cmd('sudo','-n','/usr/sbin/sshd','-t','-f',str(cfg))
+              p=subprocess.Popen(['sudo','-n','/usr/sbin/sshd','-D','-e','-f',str(cfg)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              try:
+                  for _ in range(50):
+                      if p.poll() is not None:raise RuntimeError('sshd exited')
+                      if pid.exists():break
+                      time.sleep(.1)
+                  else:raise RuntimeError('sshd start timeout')
+                  factors=[(False,False),(False,True),(True,False),(True,True)]
+                  random.Random(20261204+block).shuffle(factors)
+                  for is_old,current in factors:
+                      # Atomically replace just our isolated fixture KRL, not system config.
+                      tmp=root/'next.krl';tmp.write_bytes((root/('fresh.krl' if current else 'old.krl')).read_bytes());os.replace(tmp,active)
+                      k=old if is_old else replacement
+                      t=time.monotonic_ns()
+                      r=cmd('ssh','-F','/dev/null','-p',str(port),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(known),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=3','-o','CertificateFile='+str(k)+'-cert.pub','-i',str(k),user+'@127.0.0.1','fixture-request',check=False)
+                      want=255 if is_old and current else 0
+                      ok=r.returncode==want and (want!=0 or r.stdout.strip()==b'fixture-approved')
+                      emit(kind='case',block=block,revoked=is_old,current=current,status=r.returncode,expected=want,pass_=ok,ms=(time.monotonic_ns()-t)/1e6)
+                      if not ok:emit(kind='diagnostic',block=block,error=r.stderr[-300:].decode(errors='replace'))
+                      assert ok
+              finally:
+                  if pid.exists():
+                      n=pid.read_text().strip();assert n.isdigit() and int(n)>1
+                      cmd('sudo','-n','kill','-TERM',n,check=False)
+                  if p.poll() is None:
+                      try:p.wait(timeout=8)
+                      except subprocess.TimeoutExpired:p.terminate();p.wait(timeout=5)
+                  with socket.socket() as s:s.settimeout(1);assert s.connect_ex(('127.0.0.1',port))!=0
+                  emit(kind='sshd_cleanup',block=block,pass_=True)
+          os.umask(0o077)
+          with tempfile.TemporaryDirectory(prefix='restricted-ssh-') as d:
+              for b in range(1,4):
+                  root=pathlib.Path(d)/str(b);root.mkdir(mode=0o700);trial(root,b)
+          assert not pathlib.Path(d).exists()
+          emit(kind='closeout',cells=12,pass_=True,scratch_cleanup=True)
+          PY
+          python -B probe.py
