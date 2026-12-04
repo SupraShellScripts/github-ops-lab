@@ -1,0 +1,216 @@
+name: Native container namespace topology experiment
+on:
+  push:
+    branches: [experiment/native-container-topology-20261204]
+    paths: [.github/workflows/native-container-topology.yml]
+permissions: {}
+jobs:
+  topology:
+    name: Namespace topology (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      GO111MODULE: "off"
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Run bounded synthetic topology experiment
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./native-topology.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          go version
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          cat > probe.go <<'GO'
+          package main
+          
+          import (
+           "context"
+           "encoding/json"
+           "errors"
+           "fmt"
+           "io"
+           "net"
+           "net/http"
+           "os"
+           "time"
+          )
+          
+          const token = "fixture-only"
+          const path = "/data/origin.sock"
+          
+          func serve(l net.Listener, h http.Handler) {
+           fmt.Println("READY")
+           if err := (&http.Server{Handler:h, ReadHeaderTimeout:2*time.Second, IdleTimeout:2*time.Second}).Serve(l); err != nil { panic(err) }
+          }
+          func listener(address string) net.Listener { l,e:=net.Listen("tcp",address); if e!=nil {panic(e)}; return l }
+          func client() *http.Client {return &http.Client{Transport:&http.Transport{Proxy:nil,DisableKeepAlives:true},Timeout:time.Second}}
+          func get(c *http.Client,u,t string)(int,string,error){req,e:=http.NewRequest("GET",u,nil);if e!=nil{return 0,"",e};req.Header.Set("X-Fixture",t);r,e:=c.Do(req);if e!=nil{return 0,"",e};defer r.Body.Close();b,e:=io.ReadAll(io.LimitReader(r.Body,128));return r.StatusCode,string(b),e}
+          func emit(name string, ok bool, status int, elapsed time.Duration){b,_:=json.Marshal(map[string]any{"case":name,"pass":ok,"status":status,"elapsed_ms":float64(elapsed)/float64(time.Millisecond)});fmt.Println(string(b));if !ok{os.Exit(1)}}
+          func main(){
+           if len(os.Args)<2{os.Exit(2)}
+           switch os.Args[1]{
+           case "broker":
+            serve(listener("127.0.0.1:18080"),http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){if r.Header.Get("X-Fixture")==token{w.WriteHeader(204)}else{w.WriteHeader(401)}}))
+           case "origin":
+            l,e:=net.Listen("unix",path);if e!=nil{panic(e)};if e=os.Chmod(path,0600);e!=nil{panic(e)}
+            serve(l,http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){fmt.Println("ORIGIN_HIT");if r.Header.Get("X-Fixture")!=""{w.WriteHeader(418);return};_,_=io.WriteString(w,"fixture-body")}))
+           case "gateway":
+            bc:=client();bc.Timeout=300*time.Millisecond
+            oc:=&http.Client{Transport:&http.Transport{Proxy:nil,DisableKeepAlives:true,DialContext:func(ctx context.Context,_,_ string)(net.Conn,error){return (&net.Dialer{}).DialContext(ctx,"unix",path)}},Timeout:time.Second}
+            serve(listener("0.0.0.0:18081"),http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){status,_,e:=get(bc,"http://127.0.0.1:18080/",r.Header.Get("X-Fixture"));if e!=nil||status!=204{w.WriteHeader(403);return};status,body,e:=get(oc,"http://origin/","");if e!=nil||status!=200||body!="fixture-body"{w.WriteHeader(502);return};_,_=io.WriteString(w,body)}))
+           case "probe":
+            if len(os.Args)!=4{os.Exit(2)};name,mode:=os.Args[2],os.Args[3];c:=client();want:=403;if mode=="shared"{want=200};start:=time.Now();s,b,e:=get(c,"http://"+name+":18081/",token);emit("gateway-positive",e==nil&&s==want&&(want!=200||b=="fixture-body"),s,time.Since(start));start=time.Now();s,_,e=get(c,"http://"+name+":18081/","wrong");emit("gateway-negative",e==nil&&s==403,s,time.Since(start));start=time.Now();s,_,e=get(c,"http://broker:18080/",token);emit("peer-direct-broker-refused",e!=nil&&s==0,s,time.Since(start));start=time.Now();conn,e:=net.DialTimeout("unix",path,time.Second);if conn!=nil{conn.Close()};emit("peer-no-origin-mount",errors.Is(e,os.ErrNotExist),0,time.Since(start))
+           case "sibling":
+            start:=time.Now();conn,e:=net.DialTimeout("unix",path,time.Second);if conn!=nil{conn.Close()};emit("sibling-uid-origin-refused",errors.Is(e,os.ErrPermission),0,time.Since(start))
+           default:os.Exit(2)
+           }
+          }
+          GO
+          gofmt -w probe.go
+          test "$(git hash-object probe.go)" = acba4586ccca6fc5aa9e48448bcd256aa6facc93
+          go vet probe.go
+          go build -trimpath -o probe probe.go
+          cat > Dockerfile <<'DOCKER'
+          FROM scratch
+          COPY probe /probe
+          USER 10001:10001
+          ENTRYPOINT ["/probe"]
+          DOCKER
+          cat > .dockerignore <<'IGNORE'
+          *
+          !probe
+          !Dockerfile
+          IGNORE
+          cat > experiment.py <<'PY'
+          import json, os, pathlib, random, subprocess, tempfile, time
+          
+          def emit(v):
+              print(json.dumps(v, sort_keys=True), flush=True)
+          
+          def cmd(*args, check=True, timeout=30):
+              p = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
+              if check and p.returncode:
+                  raise RuntimeError(f'{args[0]} {args[1]} failed: {p.stderr[-1000:]} {p.stdout[-1000:]}')
+              return p
+          
+          def docker(*args, **kw):
+              return cmd('docker', *args, **kw)
+          
+          def ready(cid):
+              for _ in range(50):
+                  if 'READY' in docker('logs', cid).stdout:
+                      return
+                  time.sleep(.1)
+              raise RuntimeError('service not ready')
+          
+          def run_cell(root, image, mode, block):
+              owned = []
+              network = None
+              d = pathlib.Path(tempfile.mkdtemp(prefix='cell-', dir=root))
+              try:
+                  cmd('sudo', 'chown', '10001:10001', str(d))
+                  cmd('sudo', 'chmod', '0700', str(d))
+                  prefix = d.name
+                  network = docker('network', 'create', '--internal', prefix).stdout.strip()
+                  assert json.loads(docker('network', 'inspect', network).stdout)[0]['Internal'] is True
+                  def create(role, net, uid='10001:10001', mount=None, alias=None, tail=()):
+                      args=['create','--name',prefix+'-'+role,'--network',net,'--user',uid,'--read-only',
+                            '--cap-drop','ALL','--security-opt','no-new-privileges:true','--memory','128m','--pids-limit','64']
+                      if alias:
+                          args+=['--network-alias',alias]
+                      if mount:
+                          args+=['--mount',f'type=bind,src={d},dst=/data'+(',readonly' if mount=='ro' else '')]
+                      cid=docker(*args,image,role,*tail).stdout.strip()
+                      owned.append(cid)
+                      info=json.loads(docker('inspect',cid).stdout)[0]
+                      assert info['Config']['User']==uid
+                      assert info['HostConfig']['ReadonlyRootfs'] is True
+                      assert info['HostConfig']['Privileged'] is False
+                      assert not info['HostConfig']['PortBindings']
+                      assert 'ALL' in info['HostConfig']['CapDrop']
+                      return cid
+                  origin=create('origin','none',mount='rw')
+                  docker('start',origin);ready(origin)
+                  broker=create('broker',network,alias='broker')
+                  docker('start',broker);ready(broker)
+                  shared=mode=='shared'
+                  gateway=create('gateway','container:'+broker if shared else network,
+                                 mount='ro',alias=None if shared else 'gateway')
+                  docker('start',gateway);ready(gateway)
+                  gi=json.loads(docker('inspect',gateway).stdout)[0]
+                  if shared:
+                      assert gi['HostConfig']['NetworkMode']=='container:'+broker
+                  else:
+                      assert not gi['HostConfig']['NetworkMode'].startswith('container:')
+                  rows=[]
+                  for role,net,uid,mount,tail in [
+                      ('probe',network,'10001:10001',None,('broker' if shared else 'gateway',mode)),
+                      ('sibling','none','10002:10002','ro',())]:
+                      cid=create(role,net,uid,mount,tail=tail)
+                      result=docker('start','-a',cid,check=False)
+                      status=json.loads(docker('inspect',cid).stdout)[0]['State']['ExitCode']
+                      for line in result.stdout.splitlines():
+                          try: row=json.loads(line)
+                          except ValueError: continue
+                          row.update(kind='case',mode=mode,block=block)
+                          emit(row); rows.append(row)
+                      assert result.returncode==0 and status==0, f'probe failed {role}'
+                  hits=docker('logs',origin).stdout.splitlines().count('ORIGIN_HIT')
+                  expected=1 if shared else 0
+                  assert hits==expected
+                  assert len(rows)==5 and all(r['pass'] is True for r in rows)
+                  emit(dict(kind='cell',mode=mode,block=block,controls=5,origin_hits=hits,expected_hits=expected))
+              finally:
+                  for cid in reversed(owned):
+                      docker('rm','-f',cid,check=False)
+                  if network:
+                      docker('network','rm',network,check=False)
+                  for cid in owned:
+                      assert docker('inspect',cid,check=False).returncode!=0
+                  if network:
+                      assert docker('network','inspect',network,check=False).returncode!=0
+                  cmd('sudo','rm','-rf','--',str(d))
+                  assert not d.exists()
+                  emit(dict(kind='cell_cleanup',mode=mode,block=block,pass_=True))
+          
+          def main():
+              root=pathlib.Path.cwd()
+              image='local/native-topology-fixture:'+os.environ['GITHUB_RUN_ID']
+              assert docker('image','inspect',image,check=False).returncode!=0
+              built=False
+              try:
+                  docker('build','--network','none','--tag',image,'.',timeout=120)
+                  built=True
+                  info=json.loads(docker('image','inspect',image).stdout)[0]
+                  emit(dict(kind='environment',arch=info['Architecture'],os=info['Os'],
+                            docker=docker('version','--format','{{.Server.Version}}').stdout.strip(),
+                            seed=20261204,blocks=3,synthetic_only=True))
+                  rng=random.Random(20261204)
+                  for block in range(1,4):
+                      modes=['separate','shared'];rng.shuffle(modes)
+                      for mode in modes:
+                          run_cell(root,image,mode,block)
+                  emit(dict(kind='closeout',cells=6,controls=30,pass_=True))
+              finally:
+                  if built or docker('image','inspect',image,check=False).returncode==0:
+                      docker('image','rm',image)
+                      assert docker('image','inspect',image,check=False).returncode!=0
+                  print('IMAGE_CLEANUP=PASS',flush=True)
+          
+          if __name__=='__main__':main()
+          PY
+          python -B experiment.py
