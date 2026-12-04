@@ -1,0 +1,168 @@
+name: Federated mTLS trust and local grant experiment
+on:
+  push:
+    branches: [experiment/federated-mtls-policy-20261204]
+    paths: [.github/workflows/federated-mtls-policy.yml]
+permissions: {}
+jobs:
+  experiment:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    env:
+      GO111MODULE: "off"
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Run independent synthetic mTLS experiment
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./federation.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          go version
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          cat > probe.go <<'GO'
+          package main
+          
+          import (
+           "bytes"
+           "crypto/ecdsa"
+           "crypto/elliptic"
+           "crypto/rand"
+           "crypto/tls"
+           "crypto/x509"
+           "crypto/x509/pkix"
+           "encoding/json"
+           "fmt"
+           "io"
+           "log"
+           "math/big"
+           mathrand "math/rand"
+           "net"
+           "net/http"
+           "net/http/httptest"
+           "net/url"
+           "os"
+           "runtime"
+           "strings"
+           "sync"
+           "time"
+          )
+          
+          type ca struct { cert *x509.Certificate; key *ecdsa.PrivateKey }
+          func must(e error) { if e != nil { panic(e) } }
+          func serial() *big.Int {v,e:=rand.Int(rand.Reader,new(big.Int).Lsh(big.NewInt(1),120));must(e);return v}
+          func root(name string) ca {
+           k,e:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);must(e)
+           t:=&x509.Certificate{SerialNumber:serial(),Subject:pkix.Name{CommonName:name},NotBefore:time.Now().Add(-time.Hour),NotAfter:time.Now().Add(time.Hour),IsCA:true,BasicConstraintsValid:true,KeyUsage:x509.KeyUsageCertSign|x509.KeyUsageCRLSign}
+           d,e:=x509.CreateCertificate(rand.Reader,t,t,&k.PublicKey,k);must(e);c,e:=x509.ParseCertificate(d);must(e);return ca{c,k}
+          }
+          func issue(c ca, identity string, server bool, expired bool) tls.Certificate {
+           k,e:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);must(e);u,e:=url.Parse(identity);must(e)
+           t:=&x509.Certificate{SerialNumber:serial(),NotBefore:time.Now().Add(-time.Minute),NotAfter:time.Now().Add(time.Hour),URIs:[]*url.URL{u},KeyUsage:x509.KeyUsageDigitalSignature,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+           if server {t.ExtKeyUsage=[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth};t.IPAddresses=[]net.IP{net.ParseIP("127.0.0.1")}}
+           if expired{t.NotBefore=time.Now().Add(-time.Hour);t.NotAfter=time.Now().Add(-time.Minute)}
+           der,e:=x509.CreateCertificate(rand.Reader,t,c.cert,&k.PublicKey,c.key);must(e);return tls.Certificate{Certificate:[][]byte{der},PrivateKey:k}
+          }
+          func pool(c ca)*x509.CertPool{p:=x509.NewCertPool();p.AddCert(c.cert);return p}
+          const aid="spiffe://a.example/worker/one"
+          const bid="spiffe://b.example/worker/one"
+          type request struct{ Audience, Resource, Generation, Key string }
+          type receipt struct { Request request; ID int }
+          type service struct{
+           mu sync.Mutex
+           target,generation,subject string
+           grant bool
+           expires time.Time
+           records map[string]receipt
+           effects int
+          }
+          func (s *service)serve(w http.ResponseWriter,r *http.Request){
+           var q request
+           d:=json.NewDecoder(io.LimitReader(r.Body,1024));d.DisallowUnknownFields()
+           if r.Method!="POST"||d.Decode(&q)!=nil {w.WriteHeader(400);return};var extra any;if d.Decode(&extra)!=io.EOF{w.WriteHeader(400);return}
+           peer:=r.TLS.PeerCertificates[0].URIs[0].String()
+           s.mu.Lock();defer s.mu.Unlock()
+           if !s.grant||!time.Now().Before(s.expires)||peer!=s.subject||q.Audience!=s.target||q.Resource!="read-fixture"||q.Generation!=s.generation||q.Key==""{w.WriteHeader(403);return}
+           key:=peer+"|"+q.Key
+           if prior,ok:=s.records[key];ok{if prior.Request!=q{w.WriteHeader(409);return};fmt.Fprint(w,prior.ID);return}
+           s.effects++;s.records[key]=receipt{q,s.effects};fmt.Fprint(w,s.effects)
+          }
+          func start(s *service,server tls.Certificate,trust map[string]*x509.CertPool)*httptest.Server{
+           h:=httptest.NewUnstartedServer(http.HandlerFunc(s.serve));h.Config.ErrorLog=log.New(io.Discard,"",0)
+           h.TLS=&tls.Config{Certificates:[]tls.Certificate{server},MinVersion:tls.VersionTLS12,ClientAuth:tls.RequireAnyClientCert,
+           VerifyConnection:func(cs tls.ConnectionState)error{
+            if len(cs.PeerCertificates)==0{return fmt.Errorf("no peer")}
+            leaf:=cs.PeerCertificates[0];if len(leaf.URIs)!=1||leaf.URIs[0].Scheme!="spiffe"{return fmt.Errorf("identity invalid")}
+            roots:=trust[leaf.URIs[0].Host];if roots==nil{return fmt.Errorf("domain not enrolled")}
+            intermediates:=x509.NewCertPool();for _,c:=range cs.PeerCertificates[1:]{intermediates.AddCert(c)}
+            _,e:=leaf.Verify(x509.VerifyOptions{Roots:roots,Intermediates:intermediates,KeyUsages:[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}});return e
+           }}
+           h.StartTLS();return h
+          }
+          func call(h *httptest.Server,root ca,cred tls.Certificate,q request)(int,string){
+           tr:=&http.Transport{Proxy:nil,DisableKeepAlives:true,TLSClientConfig:&tls.Config{RootCAs:pool(root),Certificates:[]tls.Certificate{cred},MinVersion:tls.VersionTLS12}};defer tr.CloseIdleConnections()
+           c:=&http.Client{Transport:tr,Timeout:2*time.Second};b,e:=json.Marshal(q);must(e)
+           r,e:=c.Post(h.URL,"application/json",bytes.NewReader(b));if e!=nil{return 0,""};defer r.Body.Close();out,e:=io.ReadAll(io.LimitReader(r.Body,128));must(e);return r.StatusCode,string(out)
+          }
+          func emit(v any){b,e:=json.Marshal(v);must(e);fmt.Println(string(b))}
+          func check(name string, block int, status,want,effects,wantEffects int, bodyOK bool) {
+           pass:=status==want&&effects==wantEffects&&bodyOK
+           emit(map[string]any{"kind":"case","name":name,"block":block,"status":status,"want":want,"effects":effects,"want_effects":wantEffects,"pass":pass})
+           if !pass{os.Exit(1)}
+          }
+          func effects(s *service) int{s.mu.Lock();defer s.mu.Unlock();return s.effects}
+          func newService(target,subject string,grant bool)*service{return &service{target:target,generation:"g1",subject:subject,grant:grant,expires:time.Now().Add(time.Hour),records:make(map[string]receipt)}}
+          func main(){
+           emit(map[string]any{"kind":"environment","os":runtime.GOOS,"arch":runtime.GOARCH,"go":runtime.Version(),"seed":20261204,"blocks":3,"synthetic":true})
+           rng:=mathrand.New(mathrand.NewSource(20261204))
+           for block:=1;block<=3;block++{
+            a,b,c:=root("a"),root("b"),root("c")
+            aa:=issue(a,aid,false,false); forged:=issue(c,aid,false,false); wrong:=issue(a,"spiffe://a.example/worker/two",false,false); expired:=issue(a,aid,false,true); bb:=issue(b,bid,false,false)
+            sb:=issue(b,"spiffe://b.example/receiver",true,false);sc:=issue(c,"spiffe://c.example/receiver",true,false)
+            trustB:=map[string]*x509.CertPool{"a.example":pool(a)}
+            trustC:=map[string]*x509.CertPool{"b.example":pool(b)}
+            q:=request{"b.example","read-fixture","g1","intent-1"}
+            // Full 2x2: correct vs wrong signing root, enabled vs absent local grant.
+            for _,i:=range rng.Perm(4){
+             trusted,grant:=i/2==1,i%2==1
+             s:=newService("b.example",aid,grant);h:=start(s,sb,trustB);cred:=forged;if trusted{cred=aa}
+             status,body:=call(h,b,cred,q);want,n:=0,0;if trusted{want=403;if grant{want,n=200,1}}
+             check(fmt.Sprintf("root-%t-grant-%t",trusted,grant),block,status,want,effects(s),n,want!=200||body=="1");h.Close()
+            }
+            s:=newService("b.example",aid,true);h:=start(s,sb,trustB)
+            status,body:=call(h,b,aa,q);check("valid",block,status,200,effects(s),1,body=="1")
+            status,body=call(h,b,aa,q);check("same-intent-replay",block,status,200,effects(s),1,body=="1")
+            // Wrong audience/generation/resource/subject must not touch the origin.
+            for _,x:=range []struct{name string; q request; cred tls.Certificate;want int}{
+             {"wrong-audience",request{"c.example","read-fixture","g1","other"},aa,403},
+             {"wrong-generation",request{"b.example","read-fixture","g2","other"},aa,403},
+             {"wrong-resource",request{"b.example","write-fixture","g1","other"},aa,403},
+             {"wrong-subject",q,wrong,403},{"expired-peer",q,expired,0},
+            }{status,_=call(h,b,x.cred,x.q);check(x.name,block,status,x.want,effects(s),1,true)}
+            s.mu.Lock();s.grant=false;s.mu.Unlock();status,_=call(h,b,aa,q);check("revoked-even-replay",block,status,403,effects(s),1,true)
+            s.mu.Lock();s.grant=true;s.expires=time.Now().Add(-time.Second);s.mu.Unlock();status,_=call(h,b,aa,q);check("expired-grant",block,status,403,effects(s),1,true);h.Close()
+            // C explicitly trusts B, not A. Trust is directional and nontransitive.
+            t:=newService("c.example",bid,true);hc:=start(t,sc,trustC);qc:=request{"c.example","read-fixture","g1","intent-c"}
+            status,_=call(hc,c,aa,qc);check("no-transitive-trust",block,status,0,effects(t),0,true)
+            status,body=call(hc,c,bb,qc);check("explicit-b-to-c",block,status,200,effects(t),1,strings.TrimSpace(body)=="1");hc.Close()
+           }
+           emit(map[string]any{"kind":"closeout","blocks":3,"cells":12,"controls":45,"pass":true,"durable_replay":false})
+          }
+          GO
+          gofmt -w probe.go
+          go vet probe.go
+          go build -trimpath -o probe probe.go
+          ./probe
