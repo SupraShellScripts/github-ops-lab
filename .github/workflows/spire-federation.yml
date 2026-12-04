@@ -1,0 +1,244 @@
+name: Stock SPIRE federation donor experiment
+on:
+  push:
+    branches: [experiment/spire-federation-20261204]
+    paths: [.github/workflows/spire-federation.yml]
+permissions: {}
+jobs:
+  federation:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            digest: 7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            digest: ba2804905a27ca72b0478ae790b580ea26233abafac7e480bbaf54152d5c2c5b
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      ARCH: ${{ matrix.arch }}
+      DIGEST: ${{ matrix.digest }}
+    steps:
+      - name: Run stock servers and synthetic relying services
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          umask 077
+          d=$(mktemp -d ./spire-federation.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          asset="spire-1.16.0-linux-$ARCH-musl.tar.gz"
+          curl -fsSL --retry 2 --max-time 120 "https://github.com/spiffe/spire/releases/download/v1.16.0/$asset" -o "$asset"
+          printf '%s  %s\n' "$DIGEST" "$asset" | sha256sum -c -
+          tar -xzf "$asset"
+          export SPIRE="$(find "$PWD" -type f -path '*/bin/spire-server' -print -quit)"
+          test -x "$SPIRE"
+          "$SPIRE" -version
+          python3 - <<'PY'
+          import contextlib, hashlib, http.client, http.server, itertools, json, os, pathlib, platform
+          import random, re, socket, ssl, subprocess, tempfile, threading, time
+
+          BIN=os.environ["SPIRE"]
+          BASE=pathlib.Path.cwd()
+          def emit(**kw): print(json.dumps(kw,sort_keys=True),flush=True)
+          def call(*args,check=True):
+              r=subprocess.run([BIN,*map(str,args)],capture_output=True,timeout=20)
+              if check and r.returncode:
+                  raise RuntimeError("SPIRE "+str(args[:2])+" rc="+str(r.returncode)+" "+r.stderr.decode(errors="replace")[-1200:])
+              return r
+          def port():
+              with socket.socket() as s:
+                  s.bind(("127.0.0.1",0)); return s.getsockname()[1]
+          def certs(raw):
+              return sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(x.decode())).hexdigest() for x in re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",raw,re.S))
+          class Node:
+              def __init__(self,name):
+                  self.name=name
+                  self.domain=name+".example.test"
+                  self.dir=BASE/name
+                  self.dir.mkdir()
+                  (self.dir/"data").mkdir()
+                  self.sock=self.dir/"api.sock"
+                  self.serverport=port()
+                  self.bundleport=port()
+                  self.log=None
+                  self.proc=None
+                  self.config=self.dir/"server.conf"
+                  self.config.write_text(f'''
+          server {{
+            bind_address = "127.0.0.1"
+            bind_port = "{self.serverport}"
+            socket_path = "{self.sock}"
+            trust_domain = "{self.domain}"
+            data_dir = "{self.dir}/data"
+            log_level = "WARN"
+            federation {{
+              bundle_endpoint {{
+                address = "127.0.0.1"
+                port = {self.bundleport}
+                refresh_hint = "5m"
+                profile "https_spiffe" {{}}
+              }}
+            }}
+          }}
+          plugins {{
+            DataStore "sql" {{
+              plugin_data {{
+                database_type = "sqlite3"
+                connection_string = "{self.dir}/data/store.db"
+              }}
+            }}
+            NodeAttestor "join_token" {{
+              plugin_data {{}}
+            }}
+            KeyManager "memory" {{
+              plugin_data {{}}
+            }}
+          }}
+          ''')
+              def cli(self,*args,check=True):
+                  return call(*args,"-socketPath",self.sock,check=check)
+              def start(self):
+                  call("validate","-config",self.config)
+                  self.log=open(self.dir/"server.log","wb")
+                  self.proc=subprocess.Popen([BIN,"run","-config",str(self.config)],stdout=self.log,stderr=subprocess.STDOUT)
+                  deadline=time.monotonic()+35
+                  while time.monotonic()<deadline:
+                      if self.proc.poll() is not None: break
+                      if self.sock.exists():
+                          r=self.cli("healthcheck",check=False)
+                          if r.returncode==0:
+                              self.bundle=self.dir/"root.pem"
+                              self.bundle.write_bytes(self.cli("bundle","show").stdout)
+                              assert certs(self.bundle.read_bytes())
+                              return
+                      time.sleep(.2)
+                  raise RuntimeError("server not healthy: "+self.name)
+              def mint(self,label):
+                  d=self.dir/label; d.mkdir()
+                  self.cli("x509","mint","-spiffeID",f"spiffe://{self.domain}/{label}","-dns","localhost","-ttl","10m","-write",d)
+                  assert all((d/f).is_file() for f in ("svid.pem","key.pem","bundle.pem"))
+                  assert (d/"key.pem").stat().st_mode & 0o077==0
+                  return d
+              def foreign(self,other,check=True):
+                  return self.cli("bundle","list","-id",f"spiffe://{other.domain}","-format","pem",check=check)
+              def link(self,other):
+                  self.cli("federation","create","-trustDomain",other.domain,
+                           "-bundleEndpointURL",f"https://127.0.0.1:{other.bundleport}",
+                           "-bundleEndpointProfile","https_spiffe",
+                           "-endpointSpiffeID",f"spiffe://{other.domain}/spire/server",
+                           "-trustDomainBundlePath",other.bundle)
+                  self.cli("federation","refresh","-id",f"spiffe://{other.domain}")
+                  raw=self.foreign(other).stdout
+                  assert certs(raw)==certs(other.bundle.read_bytes())
+                  dest=self.dir/(other.name+".pem")
+                  dest.write_bytes(b"\n".join(re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",raw,re.S))+b"\n")
+                  return dest
+              def stop(self):
+                  if self.proc is not None:
+                      if self.proc.poll() is None: self.proc.terminate()
+                      try: self.proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          self.proc.kill();self.proc.wait(timeout=5)
+                  if self.log is not None: self.log.close()
+          def tls_case(receiver,identity,client,client_identity,trust,allowed):
+              hits=[]
+              class H(http.server.BaseHTTPRequestHandler):
+                  def log_message(self,*args): pass
+                  def do_GET(self):
+                      peer=self.connection.getpeercert()
+                      ids=[v for k,v in peer.get("subjectAltName",()) if k=="URI"]
+                      hits.append(ids)
+                      self.send_response(200 if ids==[allowed] else 403)
+                      self.end_headers()
+                      self.wfile.write(b"synthetic")
+              server=http.server.HTTPServer(("127.0.0.1",0),H)
+              ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              ctx.load_cert_chain(identity/"svid.pem",identity/"key.pem")
+              ctx.load_verify_locations(cafile=str(trust))
+              ctx.verify_mode=ssl.CERT_REQUIRED
+              server.socket=ctx.wrap_socket(server.socket,server_side=True)
+              t=threading.Thread(target=server.serve_forever,args=(.01,));t.start()
+              try:
+                  cctx=ssl.create_default_context(cafile=str(receiver.bundle))
+                  cctx.load_cert_chain(client_identity/"svid.pem",client_identity/"key.pem")
+                  conn=http.client.HTTPSConnection("localhost",server.server_port,context=cctx,timeout=3)
+                  try:
+                      conn.request("GET","/")
+                      resp=conn.getresponse();resp.read(); result=str(resp.status)
+                  except ssl.SSLError: result="tls-reject"
+                  finally: conn.close()
+              finally:
+                  server.shutdown();server.server_close();t.join(5)
+                  assert not t.is_alive()
+              return result,len(hits)
+
+          nodes=[]
+          count=0
+          def check(name,condition,**fields):
+              global count
+              emit(kind="case",name=name,passed=bool(condition),**fields)
+              assert condition,name
+              count+=1
+          emit(kind="environment",arch=platform.machine(),version="1.16.0",asset_digest=os.environ["DIGEST"])
+          try:
+              for name in "abc":
+                  node=Node(name);nodes.append(node);node.start()
+              a,b,c=nodes
+              check("distinct-native-roots",len({tuple(certs(n.bundle.read_bytes())) for n in nodes})==3)
+              a1=a.mint("allowed");a2=a.mint("ungranted");b1=b.mint("allowed");c1=c.mint("allowed")
+              check("independent-native-svids",all((d/"svid.pem").stat().st_size>0 for d in (a1,a2,b1,c1)))
+              ba=b.link(a)
+              cb=c.link(b)
+              check("actual-authenticated-bundle-refresh-a-b",certs(ba.read_bytes())==certs(a.bundle.read_bytes()))
+              check("actual-authenticated-bundle-refresh-b-c",certs(cb.read_bytes())==certs(b.bundle.read_bytes()))
+              def absent(node,other):
+                  return not certs(node.foreign(other,check=False).stdout)
+              check("no-reverse-bundle",absent(a,b))
+              check("no-transitive-bundle",absent(c,a))
+              rows=[("a-to-b-granted",b,b1,a,a1,ba,f"spiffe://{a.domain}/allowed","200",1),
+                    ("a-to-b-ungranted",b,b1,a,a2,ba,f"spiffe://{a.domain}/allowed","403",1),
+                    ("b-to-c-granted",c,c1,b,b1,cb,f"spiffe://{b.domain}/allowed","200",1),
+                    ("a-to-c-transitive-denied",c,c1,a,a1,cb,f"spiffe://{a.domain}/allowed","tls-reject",0),
+                    ("b-to-a-reverse-denied",a,a1,b,b1,a.bundle,f"spiffe://{b.domain}/allowed","tls-reject",0)]
+              rng=random.Random("spire:"+platform.machine())
+              for block in range(1,4):
+                  rng.shuffle(rows)
+                  for name,recv,rid,client,cid,trust,allowed,want,hits in rows:
+                      result,observed=tls_case(recv,rid,client,cid,trust,allowed)
+                      check(name,result==want and observed==hits,block=block,result=result,handler_hits=observed)
+              b.cli("federation","delete","-id",f"spiffe://{a.domain}")
+              # Distinguish relationship removal from explicit trust-bundle removal.
+              after=b.foreign(a,check=False)
+              retained=bool(certs(after.stdout))
+              if retained: b.cli("bundle","delete","-id",f"spiffe://{a.domain}","-mode","restrict")
+              check("explicit-bundle-removal",absent(b,a),retained_after_relationship_delete=retained)
+              r,h=tls_case(b,b1,a,a1,b.bundle,f"spiffe://{a.domain}/allowed")
+              check("new-verifier-rejects-removed-bundle",r=="tls-reject" and h==0,result=r,handler_hits=h)
+              r,h=tls_case(b,b1,a,a1,ba,f"spiffe://{a.domain}/allowed")
+              check("stale-verifier-retains-trust-control",r=="200" and h==1,result=r,handler_hits=h)
+              r,h=tls_case(c,c1,b,b1,cb,f"spiffe://{b.domain}/allowed")
+              check("unrelated-relationship-remains",r=="200" and h==1,result=r,handler_hits=h)
+              for n in nodes:
+                  status=(pathlib.Path("/proc")/str(n.proc.pid)/"status").read_text()
+                  rss=int(re.search(r"^VmRSS:\s+(\d+)",status,re.M).group(1))
+                  threads=int(re.search(r"^Threads:\s+(\d+)",status,re.M).group(1))
+                  emit(kind="resource",node=n.name,rss_kib=rss,threads=threads)
+              assert count==25,count
+          except BaseException:
+              for n in nodes:
+                  if n.log: n.log.flush()
+                  f=n.dir/"server.log"
+                  if f.exists(): print("SERVER "+n.name+" "+f.read_text(errors="replace")[-2500:],flush=True)
+              raise
+          finally:
+              for n in reversed(nodes): n.stop()
+              assert all(n.proc is None or n.proc.poll() is not None for n in nodes)
+              emit(kind="process_cleanup",count=len(nodes),passed=True)
+          emit(kind="summary",checks=count,passed=True)
+          PY
