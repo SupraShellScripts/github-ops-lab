@@ -1,0 +1,121 @@
+name: Synthetic articulated mechanism qualification
+on:
+  push:
+    branches: [experiment/synthetic-articulated-mechanisms-20261204]
+    paths:
+      - '.github/workflows/synthetic-articulated-mechanisms.yml'
+      - 'experiments/articulated-fixture/**'
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-articulated-mechanisms-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  receiver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Execute matched receiver experiment and deterministic replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 --version
+          mkdir -p "$RUNNER_TEMP/receiver"
+          cd experiments/articulated-fixture
+          python3 transport.py "$RUNNER_TEMP/receiver/first.json"
+          python3 transport.py "$RUNNER_TEMP/receiver/second.json"
+          cmp "$RUNNER_TEMP/receiver/first.json" "$RUNNER_TEMP/receiver/second.json"
+          sha256sum "$RUNNER_TEMP/receiver/first.json"
+      - name: Retain synthetic receiver evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: synthetic-receiver
+          path: ${{ runner.temp }}/receiver/*.json
+          if-no-files-found: warn
+          retention-days: 7
+  blender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Prepare bounded native toolchain and fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/blender-fixture"
+          sudo apt-get update -qq
+          candidate=$(apt-cache policy blender | awk '/Candidate:/ {print $2; exit}')
+          test -n "$candidate" && test "$candidate" != '(none)'
+          sudo apt-get install -y --no-install-recommends "blender=$candidate" xvfb xauth ffmpeg
+          { blender --version; dpkg-query -W blender; sha256sum "$(command -v blender)"; } > "$RUNNER_TEMP/blender-fixture/toolchain.txt"
+          python3 experiments/articulated-fixture/generate.py "$RUNNER_TEMP/blender-fixture/fixture.glb"
+          echo '5d500f4380b0635e8abf7a60d030f3285d608dec8bd4f15a019a0fdd6db64f28  fixture.glb' | (cd "$RUNNER_TEMP/blender-fixture"; sha256sum -c -)
+      - name: Native import, pose checks, round trip and rendered animation
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/blender-fixture"
+          xvfb-run -a blender -b --factory-startup --python-exit-code 1 --python experiments/articulated-fixture/blender_probe.py -- "$out"
+          ffmpeg -hide_banner -loglevel error -y -framerate 12 -i "$out/frame_%03d.png" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$out/mechanism.mp4"
+          ffmpeg -v error -i "$out/mechanism.mp4" -f null -
+          sha256sum "$out/fixture.glb" "$out/roundtrip.glb" "$out/mechanism.mp4"
+      - name: Retain synthetic native evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: synthetic-blender
+          path: |
+            ${{ runner.temp }}/blender-fixture/*.json
+            ${{ runner.temp }}/blender-fixture/*.glb
+            ${{ runner.temp }}/blender-fixture/*.txt
+            ${{ runner.temp }}/blender-fixture/*.mp4
+            ${{ runner.temp }}/blender-fixture/frame_000.png
+            ${{ runner.temp }}/blender-fixture/frame_012.png
+            ${{ runner.temp }}/blender-fixture/frame_024.png
+          if-no-files-found: warn
+          retention-days: 7
+  godot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Verify native engine release and run synthetic playback
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/godot-fixture"
+          mkdir -p "$out" "$RUNNER_TEMP/godot-bin"
+          curl --fail --location --retry 2 --max-time 180 --output "$RUNNER_TEMP/godot.zip" https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip
+          echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip' | (cd "$RUNNER_TEMP"; sha256sum -c -)
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot-bin"
+          bin="$RUNNER_TEMP/godot-bin/Godot_v4.5.1-stable_linux.x86_64"
+          chmod +x "$bin"
+          { "$bin" --version; sha256sum "$bin"; } > "$out/toolchain.txt"
+          python3 experiments/articulated-fixture/generate.py "$out/fixture.glb"
+          echo '5d500f4380b0635e8abf7a60d030f3285d608dec8bd4f15a019a0fdd6db64f28  fixture.glb' | (cd "$out"; sha256sum -c -)
+          "$bin" --headless --path experiments/articulated-fixture --script res://godot_probe.gd -- "$out"
+          test -s "$out/godot_receipt.json"
+      - name: Retain synthetic native evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: synthetic-godot
+          path: |
+            ${{ runner.temp }}/godot-fixture/*.json
+            ${{ runner.temp }}/godot-fixture/*.glb
+            ${{ runner.temp }}/godot-fixture/*.txt
+          if-no-files-found: warn
+          retention-days: 7
