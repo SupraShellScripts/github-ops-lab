@@ -1,0 +1,202 @@
+name: Dual-zone TLS admission experiment
+on:
+  push:
+    branches: [experiment/dual-zone-tls-20261204]
+    paths: [.github/workflows/dual-zone-tls.yml]
+permissions: {}
+jobs:
+  experiment:
+    name: Dual-zone TLS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      GO111MODULE: "off"
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Run bounded synthetic two-zone experiment
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./dual-zone.XXXXXX)
+          trap 'cd ..; sudo rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          go version
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          cat > probe.go <<'GO'
+          package main
+          
+          import (
+           "crypto/tls"
+           "crypto/x509"
+           "encoding/json"
+           "fmt"
+           "io"
+           "net"
+           "net/http"
+           "os"
+           "time"
+          )
+          const fixture="synthetic-only"
+          func serve(addr string,h http.Handler,secure bool) {
+           l,e:=net.Listen("tcp",addr);if e!=nil{panic(e)}
+           s:=&http.Server{Handler:h,ReadHeaderTimeout:2*time.Second,IdleTimeout:2*time.Second,TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12}}
+           fmt.Println("READY")
+           if secure{e=s.ServeTLS(l,"/cert/cert.pem","/cert/key.pem")}else{e=s.Serve(l)}
+           if e!=nil{panic(e)}
+          }
+          func client(roots *x509.CertPool)*http.Client{return &http.Client{Transport:&http.Transport{Proxy:nil,DisableKeepAlives:true,TLSClientConfig:&tls.Config{RootCAs:roots,MinVersion:tls.VersionTLS12}},Timeout:600*time.Millisecond}}
+          func get(c *http.Client,u,t string)(int,string,error){q,e:=http.NewRequest("GET",u,nil);if e!=nil{return 0,"",e};q.Header.Set("X-Fixture",t);r,e:=c.Do(q);if e!=nil{return 0,"",e};defer r.Body.Close();b,e:=io.ReadAll(io.LimitReader(r.Body,128));return r.StatusCode,string(b),e}
+          func verify(name string,ok bool,status int,t time.Time){v,_:=json.Marshal(map[string]any{"case":name,"pass":ok,"status":status,"elapsed_ms":float64(time.Since(t))/float64(time.Millisecond)});fmt.Println(string(v));if !ok{os.Exit(1)}}
+          func probe(c *http.Client,name,url,tok string,want int,body string){t:=time.Now();s,b,e:=get(c,url,tok);verify(name,(want==0&&e!=nil&&s==0)||(e==nil&&s==want&&(body==""||body==b)),s,t)}
+          func main(){
+           if len(os.Args)<2{os.Exit(2)}
+           switch os.Args[1]{
+           case "authority":
+            serve("0.0.0.0:18082",http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){fmt.Println("UPSTREAM_HIT");if r.Header.Get("X-Fixture")!=fixture{w.WriteHeader(401);return};_,_=io.WriteString(w,"upstream-ok")}),true)
+           case "broker":
+            pem,e:=os.ReadFile("/trust/ca.pem");if e!=nil{panic(e)};roots:=x509.NewCertPool();if !roots.AppendCertsFromPEM(pem){panic("trust invalid")};c:=client(roots)
+            serve("127.0.0.1:18080",http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){if r.Header.Get("X-Fixture")!=fixture{w.WriteHeader(401);return};s,b,e:=get(c,"https://authority:18082/",fixture);if e!=nil||s!=200||b!="upstream-ok"{w.WriteHeader(503);return};w.WriteHeader(204)}),false)
+           case "gateway":
+            c:=client(nil)
+            serve(os.Args[2]+":18081",http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){s,_,e:=get(c,"http://127.0.0.1:18080/",r.Header.Get("X-Fixture"));if e!=nil||s!=204{w.WriteHeader(403);return};_,_=io.WriteString(w,"fixture-approved")}),false)
+           case "front-probe":
+            c:=client(nil);want:=403;if os.Args[4]=="allow"{want=200}
+            probe(c,"valid-through-gateway","http://"+os.Args[2]+":18081/",fixture,want,map[bool]string{true:"fixture-approved"}[want==200])
+            probe(c,"invalid-through-gateway","http://"+os.Args[2]+":18081/","wrong",403,"")
+            probe(c,"front-direct-broker","http://"+os.Args[2]+":18080/",fixture,0,"")
+            // TCP connection to the separately enrolled upstream address must fail;
+            // an untrusted TLS error is not sufficient evidence of route isolation.
+            t:=time.Now();l,e:=net.DialTimeout("tcp",os.Args[3]+":18082",600*time.Millisecond);if l!=nil{l.Close()};verify("front-direct-upstream",e!=nil,0,t)
+           case "back-probe":
+            c:=client(nil)
+            probe(c,"back-direct-gateway","http://"+os.Args[2]+":18081/",fixture,0,"")
+            probe(c,"back-direct-broker","http://"+os.Args[2]+":18080/",fixture,0,"")
+           default:os.Exit(2)
+           }
+          }
+          GO
+          gofmt -w probe.go
+          go vet probe.go
+          go build -trimpath -o probe probe.go
+          cat > Dockerfile <<'DOCKER'
+          FROM scratch
+          COPY probe /probe
+          USER 10001:10001
+          ENTRYPOINT ["/probe"]
+          DOCKER
+          printf '*\n!probe\n!Dockerfile\n' > .dockerignore
+          mkdir trusted wrong trust
+          for n in trusted wrong; do
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=authority -addext subjectAltName=DNS:authority -keyout "$n/key.pem" -out "$n/cert.pem" >/dev/null 2>&1
+          done
+          cp trusted/cert.pem trust/ca.pem
+          sudo chown -R 10001:10001 trusted wrong trust
+          sudo chmod 0700 trusted wrong trust
+          sudo chmod 0600 trusted/key.pem wrong/key.pem
+          cat > experiment.py <<'PY'
+          import json, os, pathlib, random, subprocess, time
+          
+          def emit(v):
+              print(json.dumps(v, sort_keys=True), flush=True)
+          
+          def cmd(*args, check=True, timeout=30):
+              p=subprocess.run(args,text=True,capture_output=True,timeout=timeout)
+              if check and p.returncode:
+                  raise RuntimeError(f'{args[0]} {args[1]} failed: {p.stderr[-900:]} {p.stdout[-900:]}')
+              return p
+          
+          def docker(*args, **kw): return cmd('docker',*args,**kw)
+          
+          def inspect(cid): return json.loads(docker('inspect',cid).stdout)[0]
+          
+          def ready(cid):
+              for _ in range(60):
+                  if 'READY' in docker('logs',cid).stdout: return
+                  if not inspect(cid)['State']['Running']: raise RuntimeError('service exited')
+                  time.sleep(.1)
+              raise RuntimeError('service not ready')
+          
+          def addr(cid,net):
+              return inspect(cid)['NetworkSettings']['Networks'][net]['IPAddress']
+          
+          def cell(root,image,dual,trust,block):
+              tag=f"dz-{os.environ['GITHUB_RUN_ID']}-{block}-{int(dual)}-{int(trust)}"
+              networks=[];owned=[]
+              try:
+                  front=tag+'-front';back=tag+'-back'
+                  for n in (front,back):
+                      networks.append(docker('network','create','--internal',n).stdout.strip())
+                      assert json.loads(docker('network','inspect',n).stdout)[0]['Internal'] is True
+                  def create(role,network,alias=None,mount=None,args=()):
+                      argv=['create','--name',tag+'-'+role,'--network',network,'--read-only','--user','10001:10001','--cap-drop','ALL','--security-opt','no-new-privileges:true','--memory','128m','--pids-limit','64']
+                      if alias: argv+=['--network-alias',alias]
+                      if mount: argv+=['--mount',mount]
+                      cid=docker(*argv,image,role,*args).stdout.strip();owned.append(cid)
+                      info=inspect(cid)
+                      assert not info['HostConfig']['PortBindings']
+                      assert info['HostConfig']['ReadonlyRootfs'] and not info['HostConfig']['Privileged']
+                      return cid
+                  certdir=root/('trusted' if trust else 'wrong')
+                  authority=create('authority',back,alias='authority',mount=f'type=bind,src={certdir},dst=/cert,readonly')
+                  docker('start',authority);ready(authority);authority_ip=addr(authority,back)
+                  broker=create('broker',front,mount=f'type=bind,src={root}/trust,dst=/trust,readonly')
+                  if dual: docker('network','connect',back,broker)
+                  docker('start',broker);ready(broker)
+                  front_ip=addr(broker,front)
+                  gateway=create('gateway','container:'+broker,args=(front_ip,))
+                  docker('start',gateway);ready(gateway)
+                  cases=[]
+                  for role,net,args in [('front-probe',front,(front_ip,authority_ip,'allow' if dual and trust else 'deny')),
+                                        ('back-probe',back,((addr(broker,back) if dual else front_ip),))]:
+                      cid=create(role,net,args=args)
+                      p=docker('start','-a',cid,check=False)
+                      for line in p.stdout.splitlines():
+                          try: row=json.loads(line)
+                          except ValueError: continue
+                          row.update(kind='case',dual=dual,trust=trust,block=block)
+                          emit(row);cases.append(row)
+                      assert p.returncode==0 and inspect(cid)['State']['ExitCode']==0, f'{role} failed'
+                  hits=docker('logs',authority).stdout.splitlines().count('UPSTREAM_HIT')
+                  expected=int(dual and trust)
+                  assert hits==expected and len(cases)==6 and all(c['pass'] is True for c in cases)
+                  emit(dict(kind='cell',dual=dual,trust=trust,block=block,controls=6,upstream_hits=hits))
+              finally:
+                  for cid in reversed(owned): docker('rm','-f',cid,check=False)
+                  for n in reversed(networks): docker('network','rm',n,check=False)
+                  assert all(docker('inspect',cid,check=False).returncode!=0 for cid in owned)
+                  assert all(docker('network','inspect',n,check=False).returncode!=0 for n in networks)
+                  emit(dict(kind='cleanup',dual=dual,trust=trust,block=block,pass_=True))
+          
+          def main():
+              root=pathlib.Path.cwd()
+              image='local/dual-zone-fixture:'+os.environ['GITHUB_RUN_ID']
+              assert docker('image','inspect',image,check=False).returncode!=0
+              try:
+                  docker('build','--network','none','--tag',image,'.',timeout=120)
+                  info=json.loads(docker('image','inspect',image).stdout)[0]
+                  emit(dict(kind='environment',arch=info['Architecture'],os=info['Os'],docker=docker('version','--format','{{.Server.Version}}').stdout.strip(),seed=20261204,blocks=3,synthetic_only=True))
+                  rng=random.Random(20261204)
+                  for block in range(1,4):
+                      factors=[(a,b) for a in (False,True) for b in (False,True)];rng.shuffle(factors)
+                      for dual,trust in factors: cell(root,image,dual,trust,block)
+                  emit(dict(kind='closeout',cells=12,controls=72,pass_=True))
+              finally:
+                  if docker('image','inspect',image,check=False).returncode==0:
+                      docker('image','rm',image)
+                      assert docker('image','inspect',image,check=False).returncode!=0
+                  print('IMAGE_CLEANUP=PASS',flush=True)
+          if __name__=='__main__':main()
+          PY
+          python -B experiment.py
