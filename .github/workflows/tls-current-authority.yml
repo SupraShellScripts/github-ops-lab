@@ -1,0 +1,142 @@
+name: Mutual TLS current authority and session lifetime
+on:
+  push:
+    branches: [experiment/tls-current-authority-20261204]
+    paths: [.github/workflows/tls-current-authority.yml]
+permissions: {}
+jobs:
+  lifetime:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    env:
+      GO111MODULE: "off"
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+    steps:
+      - name: Test live TLS connections against changed certificate and grant state
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d ./tls-lifetime.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          go version
+          cat > probe.go <<'GO'
+          package main
+          import(
+            "crypto/ecdsa";"crypto/elliptic";"crypto/rand";"crypto/sha256";"crypto/tls";"crypto/x509";"crypto/x509/pkix"
+            "encoding/json";"fmt";"io";"log";"math/big";mathrand "math/rand";"net/http";"net/http/httptest";"net/http/httptrace";"net/url";"runtime";"strings";"sync/atomic";"time"
+          )
+          var base=time.Date(2026,1,1,0,0,0,0,time.UTC)
+          const identity="spiffe://fixture.example/peer"
+          func must(e error){if e!=nil{panic(e)}}
+          func require(ok bool,why string){if !ok{panic(why)}}
+          func out(x any){must(json.NewEncoder(log.Writer()).Encode(x))}
+          type issuer struct{cert *x509.Certificate;key *ecdsa.PrivateKey}
+          func makeIssuer(name string)issuer{
+            k,e:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);must(e)
+            t:=&x509.Certificate{SerialNumber:big.NewInt(1),Subject:pkix.Name{CommonName:name},NotBefore:base.Add(-time.Hour),NotAfter:base.Add(24*time.Hour),IsCA:true,BasicConstraintsValid:true,KeyUsage:x509.KeyUsageCertSign|x509.KeyUsageDigitalSignature}
+            der,e:=x509.CreateCertificate(rand.Reader,t,t,&k.PublicKey,k);must(e);c,e:=x509.ParseCertificate(der);must(e);return issuer{c,k}
+          }
+          func issue(c issuer,server bool,serial int64,until time.Time)tls.Certificate{
+            k,e:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);must(e)
+            t:=&x509.Certificate{SerialNumber:big.NewInt(serial),Subject:pkix.Name{CommonName:"synthetic"},NotBefore:base.Add(-time.Minute),NotAfter:until,KeyUsage:x509.KeyUsageDigitalSignature,BasicConstraintsValid:true}
+            if server{t.DNSNames=[]string{"localhost"};t.ExtKeyUsage=[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}else{u,e:=url.Parse(identity);must(e);t.URIs=[]*url.URL{u};t.ExtKeyUsage=[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+            der,e:=x509.CreateCertificate(rand.Reader,t,c.cert,&k.PublicKey,c.key);must(e);leaf,e:=x509.ParseCertificate(der);must(e)
+            return tls.Certificate{Certificate:[][]byte{der},PrivateKey:k,Leaf:leaf}
+          }
+          func pool(c issuer)*x509.CertPool{p:=x509.NewCertPool();p.AddCert(c.cert);return p}
+          type state struct{now time.Time;roots *x509.CertPool;fingerprint [32]byte;grant bool}
+          type treatment struct{mode,change,policy string}
+          type result struct{status int;reused bool;transport string}
+          func makeClient(cert tls.Certificate,roots *x509.CertPool)(*http.Client,*http.Transport){
+            tr:=&http.Transport{TLSClientConfig:&tls.Config{RootCAs:roots,ServerName:"localhost",Certificates:[]tls.Certificate{cert},MinVersion:tls.VersionTLS13,MaxVersion:tls.VersionTLS13,Time:func()time.Time{return base}},MaxIdleConnsPerHost:1,MaxConnsPerHost:1,IdleConnTimeout:10*time.Second,ForceAttemptHTTP2:false}
+            return &http.Client{Transport:tr,Timeout:5*time.Second},tr
+          }
+          func call(c *http.Client,endpoint string)result{
+            q,e:=http.NewRequest("GET",endpoint,nil);must(e);var reused bool
+            q=q.WithContext(httptrace.WithClientTrace(q.Context(),&httptrace.ClientTrace{GotConn:func(info httptrace.GotConnInfo){reused=info.Reused}}))
+            r,e:=c.Do(q)
+            if e!=nil{
+              require(strings.Contains(e.Error(),"tls:")||strings.Contains(e.Error(),"remote error"),"unexpected transport error: "+e.Error())
+              return result{0,reused,"tls-reject"}
+            }
+            _,e=io.Copy(io.Discard,r.Body);must(e);must(r.Body.Close())
+            return result{r.StatusCode,reused,"ok"}
+          }
+          func cell(block int,t treatment){
+            serverCA,clientCA,nextCA:=makeIssuer("server-root"),makeIssuer("peer-root"),makeIssuer("replacement-root")
+            server:=issue(serverCA,true,2,base.Add(time.Hour))
+            peer:=issue(clientCA,false,3,base.Add(2*time.Minute))
+            replacement:=issue(clientCA,false,4,base.Add(time.Hour))
+            initial:=state{base,pool(clientCA),sha256.Sum256(peer.Leaf.Raw),true}
+            var current atomic.Pointer[state];current.Store(&initial)
+            var hits,allowed,handshakes atomic.Int64
+            handler:=http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+              hits.Add(1);s:=current.Load()
+              ok:=r.TLS!=nil&&len(r.TLS.VerifiedChains)>0
+              if ok{
+                leaf:=r.TLS.PeerCertificates[0];ok=len(leaf.URIs)==1&&leaf.URIs[0].String()==identity
+                if ok&&t.policy=="per-operation"{
+                  inter:=x509.NewCertPool();for _,cert:=range r.TLS.PeerCertificates[1:]{inter.AddCert(cert)}
+                  _,e:=leaf.Verify(x509.VerifyOptions{Roots:s.roots,Intermediates:inter,CurrentTime:s.now,KeyUsages:[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+                  ok=e==nil&&sha256.Sum256(leaf.Raw)==s.fingerprint&&s.grant
+                }
+              }
+              if !ok{w.WriteHeader(403);return}
+              allowed.Add(1);w.WriteHeader(200);fmt.Fprint(w,"synthetic")
+            })
+            srv:=httptest.NewUnstartedServer(handler);srv.Config.ErrorLog=log.New(io.Discard,"",0)
+            cfg:=&tls.Config{Certificates:[]tls.Certificate{server},MinVersion:tls.VersionTLS13,MaxVersion:tls.VersionTLS13,ClientAuth:tls.RequireAndVerifyClientCert,SessionTicketsDisabled:true,NextProtos:[]string{"http/1.1"}}
+            cfg.GetConfigForClient=func(_ *tls.ClientHelloInfo)(*tls.Config,error){s:=current.Load();next:=cfg.Clone();next.GetConfigForClient=nil;next.ClientCAs=s.roots;next.Time=func()time.Time{return s.now};next.VerifyConnection=func(cs tls.ConnectionState)error{require(len(cs.VerifiedChains)>0,"no verified chain");handshakes.Add(1);return nil};return next,nil}
+            srv.TLS=cfg;srv.StartTLS();defer srv.Close()
+            c,tr:=makeClient(peer,pool(serverCA));defer tr.CloseIdleConnections()
+            first:=call(c,srv.URL);require(first.status==200&&!first.reused&&hits.Load()==1,"initial positive")
+            change:=initial
+            switch t.change{case "unchanged":case "grant-revoked":change.grant=false;case "expired":change.now=base.Add(3*time.Minute);case "issuer-removed":change.roots=pool(nextCA);case "generation-replaced":change.fingerprint=sha256.Sum256(replacement.Leaf.Raw);default:panic("unknown")}
+            current.Store(&change)
+            if t.mode=="fresh"{tr.CloseIdleConnections()}
+            second:=call(c,srv.URL)
+            expected:=200
+            if t.mode=="fresh"&&(t.change=="expired"||t.change=="issuer-removed"){expected=0}else if t.policy=="per-operation"&&t.change!="unchanged"{expected=403}
+            require(second.status==expected,fmt.Sprintf("status: %v expected %d",second,expected))
+            if t.mode=="reuse"{require(second.reused&&handshakes.Load()==1,"must reuse one connection")}
+            if t.mode=="fresh"&&expected!=0{require(!second.reused&&handshakes.Load()==2,"fresh handshake")}
+            wantHits:=int64(2);if expected==0{wantHits=1}
+            require(hits.Load()==wantHits,"TLS negative must not reach handler")
+            require(allowed.Load()==1+boolInt(expected==200),"effect count")
+            rotated:=false
+            if t.change=="generation-replaced"&&t.policy=="per-operation"{
+              newClient,newTr:=makeClient(replacement,pool(serverCA));defer newTr.CloseIdleConnections()
+              newResult:=call(newClient,srv.URL);require(newResult.status==200&&!newResult.reused,"replacement must be admitted");rotated=true
+            }
+            out(map[string]any{"kind":"case","block":block,"mode":t.mode,"change":t.change,"policy":t.policy,"status":second.status,"reused":second.reused,"transport":second.transport,"unsafe_allow":t.change!="unchanged"&&second.status==200,"replacement_admitted":rotated,"passed":true})
+          }
+          func boolInt(v bool)int64{if v{return 1};return 0}
+          func main(){
+            log.SetFlags(0);log.SetOutput(io.Discard)
+            // Evidence goes to stdout; separate default HTTP diagnostic logs are discarded.
+            log.SetOutput(writer{})
+            out(map[string]any{"kind":"environment","arch":runtime.GOARCH,"go":runtime.Version(),"clock":"controlled fixture time"})
+            n:=0
+            for b:=1;b<=3;b++{var cells []treatment;for _,m:=range []string{"fresh","reuse"}{for _,ch:=range []string{"unchanged","grant-revoked","expired","issuer-removed","generation-replaced"}{for _,p:=range []string{"handshake-only","per-operation"}{cells=append(cells,treatment{m,ch,p})}}}
+              r:=mathrand.New(mathrand.NewSource(int64(91+b)));r.Shuffle(len(cells),func(i,j int){cells[i],cells[j]=cells[j],cells[i]})
+              for _,t:=range cells{cell(b,t);n++}
+            }
+            require(n==60,"matrix")
+            out(map[string]any{"kind":"summary","checks":n,"passed":true})
+          }
+          type writer struct{}
+          func(writer)Write(p []byte)(int,error){return fmt.Print(string(p))}
+          GO
+          gofmt -w probe.go
+          go vet probe.go
+          go build -trimpath -o probe probe.go
+          ./probe
