@@ -1,0 +1,433 @@
+name: Native SPIRE agent workload federation
+on:
+  push:
+    branches: [experiment/spire-workload-federation-20261204]
+    paths: [.github/workflows/spire-workload-federation.yml]
+permissions: {}
+jobs:
+  federation:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            digest: 7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            digest: ba2804905a27ca72b0478ae790b580ea26233abafac7e480bbaf54152d5c2c5b
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      ARCH: ${{ matrix.arch }}
+      DIGEST: ${{ matrix.digest }}
+    steps:
+      - name: Run stock servers and synthetic relying services
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          umask 077
+          d=$(mktemp -d ./spire-federation.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          asset="spire-1.16.0-linux-$ARCH-musl.tar.gz"
+          curl -fsSL --retry 2 --max-time 120 "https://github.com/spiffe/spire/releases/download/v1.16.0/$asset" -o "$asset"
+          printf '%s  %s\n' "$DIGEST" "$asset" | sha256sum -c -
+          tar -xzf "$asset"
+          export SPIRE="$(find "$PWD" -type f -path '*/bin/spire-server' -print -quit)"
+          test -x "$SPIRE"
+          export SPIRE_AGENT="$(find "$PWD" -type f -path '*/bin/spire-agent' -print -quit)"
+          test -x "$SPIRE_AGENT"
+          "$SPIRE" -version
+          python3 - <<'PY'
+          import contextlib, hashlib, http.client, http.server, itertools, json, os, pathlib, platform
+          import random, re, socket, ssl, subprocess, tempfile, threading, time, shutil
+
+          BIN=os.environ["SPIRE"]
+          BASE=pathlib.Path.cwd()
+          def emit(**kw): print(json.dumps(kw,sort_keys=True),flush=True)
+          def call(*args,check=True):
+              r=subprocess.run([BIN,*map(str,args)],capture_output=True,timeout=20)
+              if check and r.returncode:
+                  raise RuntimeError("SPIRE "+str(args[:2])+" rc="+str(r.returncode)+" "+r.stderr.decode(errors="replace")[-1200:])
+              return r
+          def port():
+              with socket.socket() as s:
+                  s.bind(("127.0.0.1",0)); return s.getsockname()[1]
+          def certs(raw):
+              return sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(x.decode())).hexdigest() for x in re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",raw,re.S))
+          class Node:
+              def __init__(self,name):
+                  self.name=name
+                  self.domain=name+".example.test"
+                  self.dir=BASE/name
+                  self.dir.mkdir()
+                  (self.dir/"data").mkdir()
+                  self.sock=self.dir/"api.sock"
+                  self.serverport=port()
+                  self.bundleport=port()
+                  self.log=None
+                  self.proc=None
+                  self.config=self.dir/"server.conf"
+                  self.config.write_text(f'''
+          server {{
+            bind_address = "127.0.0.1"
+            bind_port = "{self.serverport}"
+            socket_path = "{self.sock}"
+            trust_domain = "{self.domain}"
+            data_dir = "{self.dir}/data"
+            log_level = "WARN"
+            federation {{
+              bundle_endpoint {{
+                address = "127.0.0.1"
+                port = {self.bundleport}
+                refresh_hint = "5m"
+                profile "https_spiffe" {{}}
+              }}
+            }}
+          }}
+          plugins {{
+            DataStore "sql" {{
+              plugin_data {{
+                database_type = "sqlite3"
+                connection_string = "{self.dir}/data/store.db"
+              }}
+            }}
+            NodeAttestor "join_token" {{
+              plugin_data {{}}
+            }}
+            KeyManager "memory" {{
+              plugin_data {{}}
+            }}
+          }}
+          ''')
+              def cli(self,*args,check=True):
+                  return call(*args,"-socketPath",self.sock,check=check)
+              def start(self):
+                  call("validate","-config",self.config)
+                  self.log=open(self.dir/"server.log","wb")
+                  self.proc=subprocess.Popen([BIN,"run","-config",str(self.config)],stdout=self.log,stderr=subprocess.STDOUT)
+                  deadline=time.monotonic()+35
+                  while time.monotonic()<deadline:
+                      if self.proc.poll() is not None: break
+                      if self.sock.exists():
+                          r=self.cli("healthcheck",check=False)
+                          if r.returncode==0:
+                              self.bundle=self.dir/"root.pem"
+                              self.bundle.write_bytes(self.cli("bundle","show").stdout)
+                              assert certs(self.bundle.read_bytes())
+                              return
+                      time.sleep(.2)
+                  raise RuntimeError("server not healthy: "+self.name)
+              def mint(self,label):
+                  d=self.dir/label; d.mkdir()
+                  self.cli("x509","mint","-spiffeID",f"spiffe://{self.domain}/{label}","-dns","localhost","-ttl","10m","-write",d)
+                  assert all((d/f).is_file() for f in ("svid.pem","key.pem","bundle.pem"))
+                  assert (d/"key.pem").stat().st_mode & 0o077==0
+                  return d
+              def foreign(self,other,check=True):
+                  return self.cli("bundle","list","-id",f"spiffe://{other.domain}","-format","pem",check=check)
+              def link(self,other):
+                  self.cli("federation","create","-trustDomain",other.domain,
+                           "-bundleEndpointURL",f"https://127.0.0.1:{other.bundleport}",
+                           "-bundleEndpointProfile","https_spiffe",
+                           "-endpointSpiffeID",f"spiffe://{other.domain}/spire/server",
+                           "-trustDomainBundlePath",other.bundle)
+                  self.cli("federation","refresh","-id",f"spiffe://{other.domain}")
+                  raw=self.foreign(other).stdout
+                  assert certs(raw)==certs(other.bundle.read_bytes())
+                  dest=self.dir/(other.name+".pem")
+                  dest.write_bytes(b"\n".join(re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",raw,re.S))+b"\n")
+                  return dest
+              def stop(self):
+                  if self.proc is not None:
+                      if self.proc.poll() is None: self.proc.terminate()
+                      try: self.proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          self.proc.kill();self.proc.wait(timeout=5)
+                  if self.log is not None: self.log.close()
+          def tls_case(receiver,identity,client,client_identity,trust,allowed):
+              hits=[]
+              class H(http.server.BaseHTTPRequestHandler):
+                  def log_message(self,*args): pass
+                  def do_GET(self):
+                      peer=self.connection.getpeercert()
+                      ids=[v for k,v in peer.get("subjectAltName",()) if k=="URI"]
+                      hits.append(ids)
+                      self.send_response(200 if ids==[allowed] else 403)
+                      self.end_headers()
+                      self.wfile.write(b"synthetic")
+              server=http.server.HTTPServer(("127.0.0.1",0),H)
+              ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              ctx.load_cert_chain(identity/"svid.pem",identity/"key.pem")
+              ctx.load_verify_locations(cafile=str(trust))
+              ctx.verify_mode=ssl.CERT_REQUIRED
+              server.socket=ctx.wrap_socket(server.socket,server_side=True)
+              t=threading.Thread(target=server.serve_forever,args=(.01,));t.start()
+              try:
+                  cctx=ssl.create_default_context(cafile=str(receiver.bundle))
+                  cctx.load_cert_chain(client_identity/"svid.pem",client_identity/"key.pem")
+                  conn=http.client.HTTPSConnection("localhost",server.server_port,context=cctx,timeout=3)
+                  try:
+                      conn.request("GET","/")
+                      resp=conn.getresponse();resp.read(); result=str(resp.status)
+                  except ssl.SSLError: result="tls-reject"
+                  finally: conn.close()
+              finally:
+                  server.shutdown();server.server_close();t.join(5)
+                  assert not t.is_alive()
+              return result,len(hits)
+
+          AGENT=os.environ["SPIRE_AGENT"]
+          def agent_call(*args,check=True):
+              r=subprocess.run([AGENT,*map(str,args)],capture_output=True,timeout=12)
+              if check and r.returncode:
+                  raise RuntimeError("agent "+str(args[:2])+" rc="+str(r.returncode)+" "+r.stderr.decode(errors="replace")[-800:])
+              return r
+          def wait_for(f,label,seconds=40):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  result=f()
+                  if result is not None: return result
+                  time.sleep(.5)
+              raise RuntimeError("timeout: "+label)
+          class Agent:
+              def __init__(self,node):
+                  self.node=node
+                  self.dir=node.dir/"agent"
+                  self.dir.mkdir()
+                  (self.dir/"data").mkdir()
+                  self.sock=self.dir/"api.sock"
+                  self.log=None
+                  self.proc=None
+                  self.token=self.dir/"join"
+                  output=node.cli("token","generate","-ttl","120").stdout.decode()
+                  match=re.search(r"^Token:\s+(\S+)",output,re.M)
+                  assert match,"join token result missing"
+                  self.token.write_text(match[1]+"\n")
+                  assert self.token.stat().st_mode & 0o077==0
+                  self.config=self.dir/"agent.conf"
+                  self.config.write_text(f'''
+          agent {{
+            data_dir = "{self.dir}/data"
+            log_level = "WARN"
+            server_address = "127.0.0.1"
+            server_port = "{node.serverport}"
+            socket_path = "{self.sock}"
+            trust_bundle_path = "{node.bundle}"
+            trust_domain = "{node.domain}"
+            join_token_file = "{self.token}"
+            experimental {{
+              sync_interval = "2s"
+            }}
+          }}
+          plugins {{
+            NodeAttestor "join_token" {{
+              plugin_data {{}}
+            }}
+            KeyManager "disk" {{
+              plugin_data {{
+                directory = "{self.dir}/data"
+              }}
+            }}
+            WorkloadAttestor "unix" {{
+              plugin_data {{}}
+            }}
+          }}
+          ''')
+                  self.n=0
+              def start(self):
+                  agent_call("validate","-config",self.config)
+                  self.log=open(self.dir/"agent.log","wb")
+                  self.proc=subprocess.Popen([AGENT,"run","-config",str(self.config)],stdout=self.log,stderr=subprocess.STDOUT)
+                  def ready():
+                      assert self.proc.poll() is None,"agent exited"
+                      if not self.sock.exists(): return None
+                      ids=re.findall(rb"^SPIFFE ID\s*:\s*(spiffe://\S+)",self.node.cli("agent","list").stdout,re.M)
+                      if len(ids)!=1:return None
+                      return ids[0].decode()
+                  self.id=wait_for(ready,"attested agent")
+                  assert self.id.startswith("spiffe://"+self.node.domain+"/")
+                  self.token.unlink()
+              def entry(self,name,uid,foreign=None,ttl=60):
+                  args=["entry","create","-parentID",self.id,"-spiffeID",f"spiffe://{self.node.domain}/{name}",
+                        "-selector",f"unix:uid:{uid}","-dns","localhost","-x509SVIDTTL",str(ttl)]
+                  if foreign is not None: args+=["-federatesWith",f"spiffe://{foreign.domain}"]
+                  raw=self.node.cli(*args).stdout.decode()
+                  match=re.search(r"^Entry ID\s*:\s*(\S+)",raw,re.M)
+                  assert match,"entry ID missing"
+                  return match[1]
+              def fetch(self):
+                  self.n+=1
+                  d=self.dir/("fetch-"+str(self.n))
+                  d.mkdir()
+                  start=time.monotonic_ns()
+                  r=agent_call("api","fetch","x509","-socketPath",self.sock,"-silent","-write",d,check=False)
+                  elapsed=(time.monotonic_ns()-start)/1e6
+                  if r.returncode:
+                      reason=r.stderr.decode(errors="replace")
+                      shutil.rmtree(d)
+                      if "PermissionDenied" in reason or "no identity issued" in reason.lower(): return None,"permission-denied",elapsed
+                      raise RuntimeError("unexpected workload fetch error "+reason[-700:])
+                  (d/"svid.0.pem").rename(d/"svid.pem")
+                  (d/"svid.0.key").rename(d/"key.pem")
+                  (d/"bundle.0.pem").rename(d/"bundle.pem")
+                  assert (d/"key.pem").stat().st_mode & 0o077==0
+                  assert not list(d.glob("svid.*.pem")),"unexpected extra SVID"
+                  cert=ssl._ssl._test_decode_cert(str(d/"svid.pem"))
+                  ids=[v for k,v in cert.get("subjectAltName",()) if k=="URI"]
+                  assert len(ids)==1
+                  foreign=list(d.glob("federated_bundle.*.pem"))
+                  info={"dir":d,"id":ids[0],"serial":cert["serialNumber"],"expires":ssl.cert_time_to_seconds(cert["notAfter"]),
+                        "not_before":ssl.cert_time_to_seconds(cert["notBefore"]),"foreign":foreign}
+                  return info,"ok",elapsed
+              def wait_fetch(self,expected,foreign=None,serial=None,seconds=45):
+                  def observe():
+                      result,reason,_=self.fetch()
+                      if result is None:return None
+                      ok=result["id"]==expected
+                      if foreign is not None:
+                          ok=ok and len(result["foreign"])==1 and certs(result["foreign"][0].read_bytes())==certs(foreign.bundle.read_bytes())
+                      else: ok=ok and not result["foreign"]
+                      if serial is not None:ok=ok and result["serial"]!=serial
+                      if ok:return result
+                      shutil.rmtree(result["dir"])
+                      return None
+                  return wait_for(observe,"workload identity/bundle "+expected,seconds)
+              def stop(self):
+                  if self.proc is not None:
+                      if self.proc.poll() is None:self.proc.terminate()
+                      try:self.proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait(timeout=5)
+                  if self.log:self.log.close()
+          nodes=[];agents=[];watch=None;watchfile=None;watchlog=None
+          count=0
+          def check(name,condition,**fields):
+              global count
+              emit(kind="case",name=name,passed=bool(condition),**fields)
+              assert condition,name
+              count+=1
+          def resources(label,proc):
+              path=pathlib.Path("/proc")/str(proc.pid)
+              status=(path/"status").read_text()
+              stats=(path/"stat").read_text().rsplit(")",1)[1].split()
+              return {"component":label,"rss_kib":int(re.search(r"^VmRSS:\s+(\d+)",status,re.M).group(1)),
+                      "threads":int(re.search(r"^Threads:\s+(\d+)",status,re.M).group(1)),
+                      "cpu_ticks":int(stats[11])+int(stats[12])}
+          def watch_events():
+              raw=watchfile.read_text(errors="replace") if watchfile.exists() else ""
+              sections=re.split(r"(?m)^Received \d+ svids? after [^\n]*\n",raw)[1:]
+              return [s for s in sections if "SPIFFE ID:" in s]
+          emit(kind="environment",arch=platform.machine(),version="1.16.0",asset_digest=os.environ["DIGEST"],clock_ticks=os.sysconf("SC_CLK_TCK"))
+          try:
+              for name in "ab":
+                  node=Node(name);nodes.append(node);node.start()
+              a,b=nodes
+              for node in nodes:
+                  ag=Agent(node);agents.append(ag);ag.start()
+              aa,ab=agents
+              check("two-native-attested-agents",aa.id!=ab.id)
+              check("unregistered-workload-denied",all(ag.fetch()[1]=="permission-denied" for ag in agents))
+              uid=os.getuid()
+              bad=aa.entry("wrong-selector",uid+1)
+              # Wait for the wrong-selector entry to become visible server-side, then recheck.
+              assert bad in a.cli("entry","show").stdout.decode()
+              time.sleep(3)
+              check("wrong-unix-selector-denied",aa.fetch()[1]=="permission-denied")
+              a.cli("entry","delete","-entryID",bad)
+              ba=b.link(a)
+              aid=f"spiffe://{a.domain}/workload"
+              bid=f"spiffe://{b.domain}/workload"
+              ae=aa.entry("workload",uid,ttl=60)
+              be=ab.entry("workload",uid,foreign=a,ttl=60)
+              ai=aa.wait_fetch(aid)
+              bi=ab.wait_fetch(bid,foreign=a)
+              check("native-workload-a-identity",ai["id"]==aid and not ai["foreign"])
+              check("native-workload-b-identity-and-foreign-bundle",bi["id"]==bid and len(bi["foreign"])==1 and certs(bi["foreign"][0].read_bytes())==certs(a.bundle.read_bytes()))
+              check("one-way-workload-bundle",not ai["foreign"])
+              r,h=tls_case(b,bi["dir"],a,ai["dir"],bi["foreign"][0],aid)
+              check("attested-foreign-workload-granted",r=="200" and h==1,result=r,handler_hits=h)
+              r,h=tls_case(b,bi["dir"],a,ai["dir"],bi["foreign"][0],f"spiffe://{a.domain}/other")
+              check("attested-foreign-workload-ungranted",r=="403" and h==1,result=r,handler_hits=h)
+              r,h=tls_case(a,ai["dir"],b,bi["dir"],ai["dir"]/"bundle.pem",bid)
+              check("no-reverse-workload-trust",r=="tls-reject" and h==0,result=r,handler_hits=h)
+              # Repeated bounded Workload API measurements (includes CLI process startup).
+              components=[("server-a",a.proc),("server-b",b.proc),("agent-a",aa.proc),("agent-b",ab.proc)]
+              startstats={name:resources(name,proc) for name,proc in components}
+              for block in range(1,4):
+                  order=[aa,ab];random.Random(block+os.getpid()).shuffle(order)
+                  for ag in order:
+                      rec,reason,elapsed=ag.fetch()
+                      assert reason=="ok" and rec is not None
+                      emit(kind="workload_fetch",block=block,node=ag.node.name,elapsed_ms=round(elapsed,3),
+                           svid_bytes=(rec["dir"]/"svid.pem").stat().st_size,
+                           bundle_bytes=(rec["dir"]/"bundle.pem").stat().st_size+sum(f.stat().st_size for f in rec["foreign"]))
+                      shutil.rmtree(rec["dir"])
+              for name,proc in components:
+                  after=resources(name,proc)
+                  emit(kind="resource",**after,cpu_ticks_delta=after["cpu_ticks"]-startstats[name]["cpu_ticks"])
+              # Observe the actual long-lived native CLI stream before and after bundle removal.
+              watchfile=ab.dir/"watch.log"
+              watchlog=open(watchfile,"wb")
+              watch=subprocess.Popen([AGENT,"api","watch","-socketPath",str(ab.sock)],stdout=watchlog,stderr=subprocess.STDOUT)
+              def initial_watch():
+                  assert watch.poll() is None
+                  return len(watch_events()) if any("["+a.domain+"]" in s for s in watch_events()) else None
+              initial_events=wait_for(initial_watch,"initial workload stream",20)
+              check("native-workload-stream-initial-bundle",initial_events>=1,events=initial_events)
+              # Require actual workload SVID renewal, not a second API call alone.
+              rotated=aa.wait_fetch(aid,serial=ai["serial"],seconds=105)
+              check("actual-svid-renewal",rotated["serial"]!=ai["serial"] and rotated["expires"]>ai["expires"],
+                    old_validity_seconds=ai["expires"]-ai["not_before"],new_validity_seconds=rotated["expires"]-rotated["not_before"])
+              # Refresh credentials before remaining TLS tests.
+              ai=rotated
+              bi=ab.wait_fetch(bid,foreign=a)
+              retained_bundle=bi["foreign"][0]
+              b.cli("federation","delete","-id",f"spiffe://{a.domain}")
+              retained=bool(certs(b.foreign(a,check=False).stdout))
+              check("relationship-removal-retains-bundle",retained)
+              b.cli("bundle","delete","-id",f"spiffe://{a.domain}","-mode","dissociate")
+              assert not certs(b.foreign(a,check=False).stdout)
+              after=ab.wait_fetch(bid,seconds=60)
+              check("workload-api-removes-foreign-bundle",not after["foreign"])
+              def changed_watch():
+                  assert watch.poll() is None
+                  events=watch_events()
+                  if len(events)>initial_events and "["+a.domain+"]" not in events[-1]:return len(events)
+                  return None
+              observed=wait_for(changed_watch,"workload stream bundle removal",30)
+              check("native-workload-stream-removal",observed>initial_events,events=observed)
+              r,h=tls_case(b,after["dir"],a,ai["dir"],after["dir"]/"bundle.pem",aid)
+              check("updated-relying-verifier-denies",r=="tls-reject" and h==0,result=r,handler_hits=h)
+              r,h=tls_case(b,after["dir"],a,ai["dir"],retained_bundle,aid)
+              check("stale-relying-verifier-unsafe-control",r=="200" and h==1,result=r,handler_hits=h)
+              b.cli("entry","delete","-entryID",be)
+              def no_entry():
+                  result,reason,_=ab.fetch()
+                  if result is not None:shutil.rmtree(result["dir"]);return None
+                  return reason if reason=="permission-denied" else None
+              denial=wait_for(no_entry,"deleted workload entry",60)
+              check("deleted-workload-entry-denied",denial=="permission-denied")
+              assert count==17,count
+          except BaseException:
+              # No key or join-token values are printed. Only component status and bounded error category.
+              for n in nodes:
+                  emit(kind="diagnostic",component="server-"+n.name,exit=n.proc.poll() if n.proc else None)
+              for ag in agents:
+                  emit(kind="diagnostic",component="agent-"+ag.node.name,exit=ag.proc.poll() if ag.proc else None)
+              raise
+          finally:
+              if watch is not None:
+                  if watch.poll() is None:watch.terminate()
+                  try:watch.wait(timeout=5)
+                  except subprocess.TimeoutExpired:watch.kill();watch.wait(timeout=5)
+              if watchlog:watchlog.close()
+              for ag in reversed(agents):ag.stop()
+              for n in reversed(nodes):n.stop()
+              assert all(x.proc is None or x.proc.poll() is not None for x in nodes+agents)
+              assert watch is None or watch.poll() is not None
+              emit(kind="process_cleanup",servers=len(nodes),agents=len(agents),watch=watch is not None,passed=True)
+          emit(kind="summary",checks=count,passed=True)
+          PY
