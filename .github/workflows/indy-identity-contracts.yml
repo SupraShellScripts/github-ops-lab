@@ -1,0 +1,61 @@
+name: Upstream Indy-Besu identity contract tests
+on:
+  push:
+    branches: [experiment/indy-identity-contracts-20261204]
+    paths: [.github/workflows/indy-identity-contracts.yml]
+permissions: {}
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 14
+    steps:
+      - name: Execute exact public donor suites on local Hardhat EVM
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d ./indy-contracts.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          node --version
+          npm --version
+          git init -q donor
+          git -C donor fetch --depth=1 https://github.com/hyperledger-indy/indy-besu.git 543ec573921a236e8e9e8a6e850dd650c19b0522
+          git -C donor checkout -q --detach FETCH_HEAD
+          test "$(git -C donor rev-parse HEAD)" = 543ec573921a236e8e9e8a6e850dd650c19b0522
+          git -C donor rev-parse HEAD
+          cd donor/smart_contracts
+          test "$(git hash-object package.json)" = 08eba68b1fa58f15fc4a30e8d01b3635575879e5
+          test "$(git hash-object hardhat.config.ts)" = f3b9bbbc76dc1ed243d1fb62a7d21ba01a3ec19b
+          git hash-object test/did/DidRegistry.spec.ts test/anoncreds/RevocationRegistry.spec.ts
+          sha256sum yarn.lock
+          npm exec --yes --package=yarn@1.22.22 -- yarn --version
+          npm exec --yes --package=yarn@1.22.22 -- yarn install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 120000
+          ./node_modules/.bin/hardhat --version
+          ./node_modules/.bin/hardhat compile
+          for suite in did/DidRegistry anoncreds/RevocationRegistry; do
+            log=$(mktemp)
+            if ./node_modules/.bin/hardhat test --no-compile "test/$suite.spec.ts" > "$log" 2>&1; then
+              cat "$log"
+              python3 - "$suite" "$log" <<'PY'
+          import json,re,sys,platform
+          s=open(sys.argv[2]).read()
+          n=re.findall(r"^\s*(\d+) passing\b",s,re.M)
+          assert len(n)==1 and int(n[0])>0 and not re.search(r"^\s*\d+ failing\b",s,re.M)
+          print(json.dumps({"kind":"suite","suite":sys.argv[1],"passing":int(n[0]),"arch":platform.machine(),"passed":True}))
+          PY
+            else
+              cat "$log"
+              rm -f "$log"
+              exit 1
+            fi
+            rm -f "$log"
+          done
+          cd ../..
+          # The test runner must not change any tracked upstream source.
+          git -C donor diff --exit-code
