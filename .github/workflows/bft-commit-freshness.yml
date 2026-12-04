@@ -1,0 +1,237 @@
+name: Permissioned BFT commit freshness donor
+on:
+  push:
+    branches: [experiment/bft-commit-freshness-20261204]
+    paths: [.github/workflows/bft-commit-freshness.yml]
+permissions: {}
+jobs:
+  ledger:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      SOURCE_SHA: 94d77f9f51a72e2b7d832798859f6222f08028f8
+    steps:
+      - name: Build exact public upstream and exercise isolated validators
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          umask 077
+          d=$(mktemp -d ./bft-commit.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          git init -q upstream
+          git -C upstream fetch --depth 1 https://github.com/cometbft/cometbft.git "$SOURCE_SHA"
+          git -C upstream checkout -q --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          go version
+          mkdir image
+          cd upstream
+          go build -mod=readonly -trimpath -o ../image/cometbft ./cmd/cometbft
+          cat > fixtureprobe.go <<'GO'
+          package main
+          import(
+            "bytes";"encoding/json";"fmt";"io";"net/http";"os";"strconv";"time"
+            cmtjson "github.com/cometbft/cometbft/libs/json"
+            core "github.com/cometbft/cometbft/rpc/core/types"
+            "github.com/cometbft/cometbft/types"
+          )
+          func must(e error){if e!=nil{panic(e)}}
+          func require(b bool,s string){if !b{panic(s)}}
+          func get(path string)json.RawMessage{
+            client:=&http.Client{Timeout:15*time.Second}
+            r,e:=client.Get("http://127.0.0.1:26657"+path);must(e);defer r.Body.Close()
+            body,e:=io.ReadAll(io.LimitReader(r.Body,2<<20));must(e)
+            require(r.StatusCode==200,"HTTP status")
+            var wire struct{Result json.RawMessage;Error json.RawMessage}
+            must(json.Unmarshal(body,&wire));require(len(wire.Result)>0&&string(wire.Result)!="null"&&(len(wire.Error)==0||string(wire.Error)=="null"),"RPC failure")
+            return wire.Result
+          }
+          func main(){
+            if os.Args[1]=="get"{fmt.Println(string(get(os.Args[2])));return}
+            require(os.Args[1]=="verify"&&len(os.Args)==5,"mode")
+            height,e:=strconv.ParseInt(os.Args[3],10,64);must(e)
+            gen,e:=types.GenesisDocFromFile(os.Args[2]);must(e)
+            vals:=make([]*types.Validator,0,len(gen.Validators))
+            for _,v:=range gen.Validators{vals=append(vals,types.NewValidator(v.PubKey,v.Power))}
+            require(len(vals)==4,"expected four validators")
+            set:=types.NewValidatorSet(vals)
+            var commit core.ResultCommit
+            must(cmtjson.Unmarshal(get("/commit?height="+os.Args[3]),&commit))
+            must(commit.SignedHeader.ValidateBasic(gen.ChainID))
+            require(commit.Height==height&&bytes.Equal(set.Hash(),commit.ValidatorsHash),"height or validator set mismatch")
+            must(set.VerifyCommitLightAllSignatures(gen.ChainID,commit.Commit.BlockID,height,commit.Commit))
+            var block core.ResultBlock
+            must(cmtjson.Unmarshal(get("/block?height="+os.Args[3]),&block))
+            require(block.Block!=nil&&bytes.Equal(block.Block.Hash(),commit.Commit.BlockID.Hash),"block hash mismatch")
+            require(bytes.Equal(block.Block.Data.Hash(),commit.DataHash),"transaction root mismatch")
+            found:=0
+            for _,tx:=range block.Block.Data.Txs{if bytes.Equal(tx,[]byte(os.Args[4])){found++}}
+            require(found==1,"expected transaction not included")
+            signatures:=0
+            for _,s:=range commit.Commit.Signatures{if s.BlockIDFlag==types.BlockIDFlagCommit{signatures++}}
+            require(signatures>=3,"insufficient signatures")
+            must(json.NewEncoder(os.Stdout).Encode(map[string]any{"verified":true,"height":height,"commit_signatures":signatures,"transaction_included":true}))
+          }
+          GO
+          go build -mod=readonly -trimpath -o ../image/probe fixtureprobe.go
+          go mod verify
+          cd ..
+          image/cometbft version
+          cat > image/Dockerfile <<'EOF'
+          FROM scratch
+          COPY cometbft /cometbft
+          COPY probe /probe
+          ENTRYPOINT ["/cometbft"]
+          EOF
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,platform,random,secrets,subprocess,time,urllib.parse
+          root=pathlib.Path.cwd()
+          prefix="rdte-bft-"+secrets.token_hex(4)
+          image=prefix+":trial"
+          def emit(**kw):print(json.dumps(kw,sort_keys=True),flush=True)
+          def call(*args,check=True,timeout=30):
+              r=subprocess.run(list(map(str,args)),capture_output=True,text=True,timeout=timeout)
+              if check and r.returncode:raise RuntimeError(str(args[:3])+" rc="+str(r.returncode)+" "+r.stderr[-1000:])
+              return r
+          def docker(*args,**kw):return call("docker",*args,**kw)
+          def rpc(name,method,**params):
+              path="/"+method+("?" + urllib.parse.urlencode(params) if params else "")
+              return json.loads(docker("exec",name,"/probe","get",path,timeout=22).stdout)
+          def query(name,key):
+              r=rpc(name,"abci_query",data="0x"+key.encode().hex())["response"]
+              assert int(r.get("code",0))==0
+              return (base64.b64decode(r["value"]).decode() if r.get("value") else None,int(r["height"]))
+          def height(name):
+              return int(rpc(name,"status")["sync_info"]["latest_block_height"])
+          def wait(f,label,seconds=50):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  try:result=f()
+                  except (RuntimeError,KeyError,ValueError):result=None
+                  if result is not None:return result
+                  time.sleep(.35)
+              raise RuntimeError("timeout: "+label)
+          def tx(name,value,commit=True):
+              r=rpc(name,"broadcast_tx_commit" if commit else "broadcast_tx_sync",tx="0x"+value.encode().hex())
+              if commit:
+                  assert int(r["check_tx"].get("code",0))==int(r["tx_result"].get("code",0))==0
+                  return int(r["height"])
+              assert int(r.get("code",0))==0
+              return r["hash"]
+          def proof(name,h,value):
+              r=json.loads(docker("exec",name,"/probe","verify","/state/config/genesis.json",str(h),value,timeout=22).stdout)
+              assert r["verified"] and r["transaction_included"] and r["height"]==h and r["commit_signatures"]>=3
+              return r
+          def member(name,net):return net in json.loads(docker("inspect",name).stdout)[0]["NetworkSettings"]["Networks"]
+          count=0
+          def check(block,name,condition,**fields):
+              global count
+              emit(kind="case",block=block,name=name,passed=bool(condition),**fields)
+              assert condition,name
+              count+=1
+          def run(block):
+              net=prefix+"-net-"+str(block)
+              names=[prefix+"-"+str(block)+"-"+str(i) for i in range(4)]
+              ips=["172.29.195."+str(i) for i in range(11,15)]
+              base=root/("block-"+str(block))
+              created=[];network=False
+              try:
+                  call(root/"image/cometbft","testnet","--v","4","--o",base,"--starting-ip-address",ips[0])
+                  genesis=[base/("node"+str(i))/"config/genesis.json" for i in range(4)]
+                  hashes=[hashlib.sha256(p.read_bytes()).hexdigest() for p in genesis]
+                  assert len(set(hashes))==1
+                  validators=json.loads(genesis[0].read_text())["validators"]
+                  assert len(validators)==4 and all(int(v["power"])==1 for v in validators)
+                  docker("network","create","--internal","--subnet","172.29.195.0/24",net);network=True
+                  for i,n in enumerate(names):
+                      docker("run","-d","--name",n,"--network",net,"--ip",ips[i],"--user",str(os.getuid())+":"+str(os.getgid()),
+                             "--read-only","--cap-drop","ALL","--security-opt","no-new-privileges","--memory","512m","--pids-limit","128","-e","GOMAXPROCS=2",
+                             "-v",str(base/("node"+str(i)))+":/state",image,
+                             "start","--home","/state","--proxy_app","persistent_kvstore","--rpc.laddr","tcp://127.0.0.1:26657",
+                             "--p2p.laddr","tcp://0.0.0.0:26656","--p2p.pex=false","--log_level","error")
+                      created.append(n)
+                  def healthy():
+                      h=[height(n) for n in names]
+                      return h if min(h)>=2 and max(h)-min(h)<=2 else None
+                  heights=wait(healthy,"four validator consensus")
+                  check(block,"four-native-validators-live",min(heights)>=2)
+                  old=tx(names[0],"grant=active")
+                  def all_active():
+                      q=[query(n,"grant") for n in names]
+                      return q if all(v=="active" and h>=old for v,h in q) else None
+                  wait(all_active,"all applied initial commitment")
+                  check(block,"all-apply-active",True,height=old)
+                  oldproof=proof(names[0],old,"grant=active")
+                  check(block,"initial-commit-cryptographically-verified",oldproof["verified"],height=old,signatures=oldproof["commit_signatures"])
+                  index=random.Random("bft:"+platform.machine()+":"+str(block)).randrange(4)
+                  minority=names[index];majority=[n for n in names if n!=minority]
+                  docker("network","disconnect",net,minority)
+                  check(block,"actual-one-validator-disconnect",not member(minority,net))
+                  revoked=tx(majority[0],"grant=revoked")
+                  assert revoked>old
+                  def all_revoked():
+                      q=[query(n,"grant") for n in majority]
+                      return q if all(v=="revoked" and h>=revoked for v,h in q) else None
+                  wait(all_revoked,"three validator revocation")
+                  newproof=proof(majority[1],revoked,"grant=revoked")
+                  check(block,"three-validator-revocation-verified",newproof["verified"],height=revoked,signatures=newproof["commit_signatures"])
+                  stale,h=query(minority,"grant")
+                  check(block,"isolated-node-serves-stale-state",stale=="active" and h<revoked,value=stale,height=h)
+                  previous=proof(minority,old,"grant=active")
+                  check(block,"stale-commit-still-cryptographically-valid",previous["verified"],height=old,signatures=previous["commit_signatures"])
+                  for n in majority:
+                      data=json.loads(docker("stats","--no-stream","--format","{{json .}}",n,timeout=15).stdout)
+                      emit(kind="resource",block=block,node=names.index(n),sample={k:data[k] for k in ("CPUPerc","MemUsage","NetIO","PIDs")})
+                  docker("network","connect","--ip",ips[index],net,minority)
+                  check(block,"actual-validator-reconnected",member(minority,net))
+                  current=wait(lambda: (v if v[0]=="revoked" and v[1]>=revoked else None) if (v:=query(minority,"grant")) else None,"healed node current",60)
+                  check(block,"healed-node-current",current[0]=="revoked",height=current[1])
+                  # Keep two validators connected, remove two; do not retry an uncertain tx.
+                  keep=names[:2];removed=names[2:]
+                  for n in removed:docker("network","disconnect",net,n)
+                  check(block,"actual-two-validator-disconnect",all(not member(n,net) for n in removed))
+                  time.sleep(3)
+                  baseline=[height(n) for n in keep]
+                  tx(keep[0],"probe=present",commit=False)
+                  time.sleep(5)
+                  after=[height(n) for n in keep]
+                  check(block,"two-validator-no-new-commit-bounded",after==baseline,baseline=baseline,after=after,observation_seconds=5)
+                  q=[query(n,"probe")[0] for n in keep]
+                  check(block,"mempool-acceptance-not-committed-effect",q==[None,None])
+                  q=[query(n,"grant")[0] for n in keep]
+                  check(block,"no-quorum-still-serves-cached-state",q==["revoked","revoked"])
+              except BaseException:
+                  for n in created:
+                      r=docker("logs","--tail","4",n,check=False)
+                      emit(kind="diagnostic",node=names.index(n),exit=r.returncode,tail=r.stderr[-700:])
+                  raise
+              finally:
+                  for n in reversed(created):docker("rm","-f",n,check=False)
+                  if network:docker("network","rm",net)
+                  assert all(docker("inspect",n,check=False).returncode!=0 for n in names)
+                  assert docker("network","inspect",net,check=False).returncode!=0
+                  emit(kind="block_cleanup",block=block,passed=True)
+          emit(kind="environment",arch=platform.machine(),version="0.38.26",source=os.environ["SOURCE_SHA"])
+          try:
+              docker("build","--network","none","-t",image,root/"image",timeout=120)
+              for block in range(1,4):run(block)
+              assert count==39,count
+          finally:
+              docker("image","rm",image,check=False)
+              assert docker("image","inspect",image,check=False).returncode!=0
+              emit(kind="image_cleanup",passed=True)
+          emit(kind="summary",checks=count,blocks=3,passed=True)
+          PY
