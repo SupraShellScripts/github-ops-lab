@@ -1,0 +1,259 @@
+name: Disposable transaction process recovery
+on:
+  push:
+    branches: [experiment/transaction-process-recovery-20261204]
+    paths: [.github/workflows/transaction-process-recovery.yml]
+permissions: {}
+jobs:
+  primitives:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        lane: [backup, effect]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    env:
+      LANE: ${{ matrix.lane }}
+    steps:
+      - name: Exercise public synthetic SQLite and HTTP primitives
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import contextlib, http.server, itertools, json, os, pathlib, platform
+          import random, sqlite3, subprocess, sys, tempfile, threading, urllib.request
+          import urllib.error, queue, time
+
+          def emit(**kw):
+              print(json.dumps(kw, sort_keys=True), flush=True)
+
+          def execute(db, sql, args=()):
+              with contextlib.closing(sqlite3.connect(db, timeout=5)) as c:
+                  c.execute("PRAGMA synchronous=FULL")
+                  with c:
+                      cur=c.execute(sql,args)
+                      return cur.fetchall()
+
+          def backup(src,dst):
+              with contextlib.closing(sqlite3.connect(src)) as s, contextlib.closing(sqlite3.connect(dst)) as d:
+                  s.backup(d)
+
+          class Quiet(http.server.BaseHTTPRequestHandler):
+              def log_message(self,*args): pass
+              def reply(self,status,body):
+                  self.send_response(status)
+                  self.send_header("Content-Type","application/json")
+                  self.end_headers()
+                  try: self.wfile.write(json.dumps(body).encode())
+                  except (BrokenPipeError,ConnectionResetError): pass
+
+          @contextlib.contextmanager
+          def serve(handler):
+              server=http.server.ThreadingHTTPServer(("127.0.0.1",0),handler)
+              server.daemon_threads=False
+              t=threading.Thread(target=server.serve_forever,args=(.01,))
+              t.start()
+              try: yield "http://127.0.0.1:"+str(server.server_port)
+              finally:
+                  server.shutdown()
+                  server.server_close()
+                  t.join(5)
+                  assert not t.is_alive()
+
+          def get_revision(url):
+              try:
+                  with urllib.request.urlopen(url,timeout=2) as r:
+                      assert r.status==200
+                      rev=json.load(r)["revision"]
+                      assert type(rev) is int
+                      return rev,"ok"
+              except urllib.error.HTTPError as e:
+                  assert e.code==503
+                  e.close()
+                  return None,"http-503"
+              except urllib.error.URLError as e:
+                  assert isinstance(e.reason,ConnectionRefusedError),repr(e.reason)
+                  return None,"connection-refused"
+
+          def backup_cell(root,old,availability,block):
+              live=root/"live.db"; anchor=root/"anchor.db"; snap=root/"snapshot.db"
+              execute(live,"CREATE TABLE state (revision INTEGER, revoked_grant INTEGER, valid_grant INTEGER)")
+              execute(live,"INSERT INTO state VALUES(1,1,1)")
+              execute(anchor,"CREATE TABLE head (revision INTEGER)")
+              execute(anchor,"INSERT INTO head VALUES(1)")
+              if old: backup(live,snap)
+              execute(live,"UPDATE state SET revision=2,revoked_grant=0")
+              execute(anchor,"UPDATE head SET revision=2")
+              if not old: backup(live,snap)
+              class Observer(Quiet):
+                  def do_GET(self):
+                      if availability=="unavailable":
+                          self.reply(503,{"status":"unavailable"})
+                      else:
+                          self.reply(200,{"revision":execute(anchor,"SELECT revision FROM head")[0][0]})
+              revision,revoked,valid=execute(snap,"SELECT revision,revoked_grant,valid_grant FROM state")[0]
+              with serve(Observer) as url:
+                  if availability!="stopped": observed,status=get_revision(url)
+              if availability=="stopped": observed,status=get_revision(url)
+              admit=observed is not None and observed==revision
+              assert status=={"available":"ok","unavailable":"http-503","stopped":"connection-refused"}[availability]
+              assert observed==(2 if availability=="available" else None)
+              assert admit==(not old and availability=="available")
+              assert bool(revoked)==old and valid==1
+              assert not (admit and revoked)
+              assert bool(admit and valid)==(not old and availability=="available")
+              emit(kind="backup",block=block,old=old,availability=availability,observed_revision=observed,
+                   restored_revision=revision,observer_status=status,admitted=admit,
+                   naive_revoked_allows=bool(revoked),revoked_allows=bool(admit and revoked),
+                   valid_allows=bool(admit and valid),passed=True)
+
+          CLIENT = """import json,sys,urllib.request
+          url,key=sys.argv[1:]
+          data=json.dumps({"key":key,"payload":"synthetic"}).encode()
+          with urllib.request.urlopen(urllib.request.Request(url,data=data,headers={"Content-Type":"application/json"}),timeout=10) as r:
+              assert r.status==200
+              print(r.read().decode(),flush=True)
+          """
+
+          TARGET = """import contextlib,http.server,json,os,sqlite3,sys,time
+          db,gate=sys.argv[1:]
+          class Target(http.server.BaseHTTPRequestHandler):
+              def log_message(self,*args): pass
+              def do_POST(self):
+                  n=int(self.headers["Content-Length"])
+                  assert 0<n<=1024
+                  data=json.loads(self.rfile.read(n))
+                  key=data["key"] or None; payload=data["payload"]
+                  with contextlib.closing(sqlite3.connect(db,timeout=5)) as c:
+                      c.execute("PRAGMA synchronous=FULL")
+                      with c:
+                          c.execute("BEGIN IMMEDIATE")
+                          previous=c.execute("SELECT id,payload FROM effects WHERE idem=?",(key,)).fetchone() if key else None
+                          if previous and previous[1]!=payload:
+                              status,receipt=409,None
+                          elif previous:
+                              status,receipt=200,previous[0]
+                          else:
+                              status,receipt=200,c.execute("INSERT INTO effects(idem,payload) VALUES(?,?)",(key,payload)).lastrowid
+                  if not os.path.exists(gate):
+                      print("COMMITTED",flush=True)
+                      deadline=time.monotonic()+15
+                      while not os.path.exists(gate):
+                          if time.monotonic()>deadline: raise RuntimeError("gate timeout")
+                          time.sleep(.005)
+                  try:
+                      self.send_response(status)
+                      self.end_headers()
+                      self.wfile.write(json.dumps({"receipt":receipt}).encode())
+                  except (BrokenPipeError,ConnectionResetError): pass
+          server=http.server.HTTPServer(("127.0.0.1",0),Target)
+          print("PORT "+str(server.server_port),flush=True)
+          server.serve_forever()
+          """
+
+          def wait_line(lines,prefix):
+              deadline=time.monotonic()+10
+              while True:
+                  remain=deadline-time.monotonic()
+                  assert remain>0,"missing "+prefix
+                  line=lines.get(timeout=remain)
+                  assert line is not None,"target exited"
+                  if line.startswith(prefix): return line
+
+          def start_target(db,gate):
+              p=subprocess.Popen([sys.executable,"-u","-c",TARGET,str(db),str(gate)],
+                                 stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+              lines=queue.Queue()
+              def read():
+                  for line in p.stdout: lines.put(line.strip())
+                  lines.put(None)
+              t=threading.Thread(target=read); t.start()
+              try:
+                  port=int(wait_line(lines,"PORT ").split()[1])
+                  return p,t,lines,"http://127.0.0.1:"+str(port)
+              except BaseException:
+                  stop_target((p,t,lines,"")); raise
+
+          def stop_target(proc):
+              if proc is None: return
+              p,t,_,_=proc
+              if p.poll() is None: p.kill()
+              p.wait(timeout=5)
+              t.join(timeout=5)
+              p.stdout.close()
+              assert not t.is_alive() and p.returncode==-9
+
+          def effect_cell(root,keyed,lost,restart,block):
+              db=root/"target.db"; gate=root/"ack.release"
+              execute(db,"CREATE TABLE effects(id INTEGER PRIMARY KEY, idem TEXT UNIQUE, payload TEXT NOT NULL)")
+              key="synthetic-operation" if keyed else ""
+              target=None; child=None
+              try:
+                  target=start_target(db,gate)
+                  url=target[3]
+                  child=subprocess.Popen([sys.executable,"-c",CLIENT,url,key],
+                                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                  assert wait_line(target[2],"COMMITTED")=="COMMITTED"
+                  initial=execute(db,"SELECT id FROM effects")
+                  assert len(initial)==1
+                  if lost:
+                      child.kill()
+                      child.communicate(timeout=5)
+                      assert child.returncode==-9
+                  if lost and restart:
+                      stop_target(target); target=None
+                  gate.touch()
+                  if not lost:
+                      stdout,stderr=child.communicate(timeout=10)
+                      assert child.returncode==0,stderr
+                      assert json.loads(stdout)["receipt"]==initial[0][0]
+                  if restart:
+                      if target is not None:
+                          stop_target(target); target=None
+                      target=start_target(db,gate)
+                      url=target[3]
+                      assert execute(db,"SELECT id FROM effects")==initial
+                  retry=subprocess.run([sys.executable,"-c",CLIENT,url,key],
+                                       capture_output=True,text=True,timeout=10,check=True)
+                  receipt=json.loads(retry.stdout)["receipt"]
+                  rows=execute(db,"SELECT id FROM effects ORDER BY id")
+                  assert len(rows)==(1 if keyed else 2)
+                  assert (receipt==initial[0][0])==keyed
+                  conflict=None
+                  if keyed:
+                      data=json.dumps({"key":key,"payload":"different"}).encode()
+                      try:
+                          urllib.request.urlopen(urllib.request.Request(url,data=data),timeout=2)
+                      except urllib.error.HTTPError as e:
+                          conflict=e.code
+                          e.close()
+                      else: raise AssertionError("different payload accepted")
+                      assert conflict==409 and len(execute(db,"SELECT id FROM effects"))==1
+                  emit(kind="effect",block=block,keyed=keyed,ack_lost=lost,target_restart=restart,
+                       effect_count=len(rows),same_receipt=receipt==initial[0][0],conflict_status=conflict,passed=True)
+              finally:
+                  if child is not None:
+                      if child.poll() is None: child.kill()
+                      child.communicate(timeout=5)
+                  stop_target(target)
+
+          lane=os.environ["LANE"]
+          arch=platform.machine()
+          emit(kind="environment",lane=lane,arch=arch,python=platform.python_version(),sqlite=sqlite3.sqlite_version)
+          rng=random.Random("recovery-v2:"+arch+":"+lane)
+          count=0
+          with tempfile.TemporaryDirectory(prefix="sqlite-process-recovery-") as directory:
+              base=pathlib.Path(directory)
+              for block in range(1,4):
+                  cells=list(itertools.product((False,True),("available","unavailable","stopped"))) if lane=="backup" else list(itertools.product((False,True),repeat=3))
+                  rng.shuffle(cells)
+                  for cell in cells:
+                      root=base/str(count); root.mkdir()
+                      (backup_cell if lane=="backup" else effect_cell)(root,*cell,block)
+                      count+=1
+          assert not base.exists()
+          assert count==(18 if lane=="backup" else 24)
+          emit(kind="summary",lane=lane,cells=count,cleanup=True,passed=True)
+          PY
