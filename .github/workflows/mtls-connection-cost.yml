@@ -1,0 +1,213 @@
+name: Mutual TLS connection cost screening
+on:
+  push:
+    branches: [experiment/mtls-connection-cost-20261204]
+    paths: [.github/workflows/mtls-connection-cost.yml]
+permissions: {}
+jobs:
+  screening:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    env:
+      GO111MODULE: "off"
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Measure synthetic client and server on actual TCP
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          d=$(mktemp -d ./mtls-cost.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          go version
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          cat > probe.go <<'GO'
+          package main
+          import (
+            "bufio";"context";"crypto/ecdsa";"crypto/elliptic";"crypto/rand";"crypto/tls";"crypto/x509";"crypto/x509/pkix";"encoding/json";"encoding/pem";"fmt";"io";"math/big";"net";"net/http";"net/url";"os";"path/filepath";"sort";"strconv";"strings";"sync";"sync/atomic";"syscall";"time"
+          )
+          const payload="synthetic-reply!"
+          const principal="spiffe://fixture.example/client"
+          func must(e error){if e!=nil{panic(e)}}
+          func require(b bool,s string){if !b{panic(s)}}
+          func output(x any){must(json.NewEncoder(os.Stdout).Encode(x))}
+          func write(p string,b []byte){must(os.WriteFile(p,b,0600))}
+          func cert(dir,name string,parent *x509.Certificate,sign *ecdsa.PrivateKey,server bool)(*x509.Certificate,*ecdsa.PrivateKey){
+            key,e:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);must(e)
+            serial,e:=rand.Int(rand.Reader,new(big.Int).Lsh(big.NewInt(1),120));must(e)
+            now:=time.Now()
+            t:=&x509.Certificate{SerialNumber:serial,Subject:pkix.Name{CommonName:name},NotBefore:now.Add(-time.Minute),NotAfter:now.Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature,BasicConstraintsValid:true}
+            if parent==nil{t.IsCA=true;t.KeyUsage|=x509.KeyUsageCertSign|x509.KeyUsageCRLSign;parent=t;sign=key
+            }else if server{t.DNSNames=[]string{"localhost"};t.ExtKeyUsage=[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+            }else{u,e:=url.Parse(principal);must(e);t.URIs=[]*url.URL{u};t.ExtKeyUsage=[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+            der,e:=x509.CreateCertificate(rand.Reader,t,parent,&key.PublicKey,sign);must(e)
+            p,e:=x509.ParseCertificate(der);must(e)
+            raw,e:=x509.MarshalPKCS8PrivateKey(key);must(e)
+            write(filepath.Join(dir,name+".pem"),pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE",Bytes:der}))
+            write(filepath.Join(dir,name+".key"),pem.EncodeToMemory(&pem.Block{Type:"PRIVATE KEY",Bytes:raw}))
+            return p,key
+          }
+          func generate(dir string){root,key:=cert(dir,"ca",nil,nil,false);cert(dir,"server",root,key,true);cert(dir,"client",root,key,false);must(os.Remove(filepath.Join(dir,"ca.key")))}
+          type counter struct{ sent,received,connections,handshakes atomic.Int64 }
+          type countedConn struct{net.Conn;c *counter}
+          func(c countedConn) Read(p []byte)(int,error){n,e:=c.Conn.Read(p);c.c.received.Add(int64(n));return n,e}
+          func(c countedConn) Write(p []byte)(int,error){n,e:=c.Conn.Write(p);c.c.sent.Add(int64(n));return n,e}
+          type countedListener struct{net.Listener;c *counter}
+          func(l countedListener) Accept()(net.Conn,error){c,e:=l.Listener.Accept();if e!=nil{return nil,e};l.c.connections.Add(1);return countedConn{c,l.c},nil}
+          func tlsConfig(dir string,server bool,c *counter)*tls.Config{
+            raw,e:=os.ReadFile(filepath.Join(dir,"ca.pem"));must(e)
+            roots:=x509.NewCertPool();require(roots.AppendCertsFromPEM(raw),"CA")
+            name:="client";if server{name="server"}
+            pair,e:=tls.LoadX509KeyPair(filepath.Join(dir,name+".pem"),filepath.Join(dir,name+".key"));must(e)
+            t:=&tls.Config{MinVersion:tls.VersionTLS13,MaxVersion:tls.VersionTLS13,Certificates:[]tls.Certificate{pair},SessionTicketsDisabled:true,NextProtos:[]string{"http/1.1"},VerifyConnection:func(s tls.ConnectionState)error{require(len(s.VerifiedChains)>0,"verified chain");c.handshakes.Add(1);return nil}}
+            if server{t.ClientAuth=tls.RequireAndVerifyClientCert;t.ClientCAs=roots}else{t.ServerName="localhost";t.RootCAs=roots}
+            return t
+          }
+          func cpu()float64{var u syscall.Rusage;must(syscall.Getrusage(syscall.RUSAGE_SELF,&u));return float64(u.Utime.Sec+u.Stime.Sec)*1000+float64(u.Utime.Usec+u.Stime.Usec)/1000}
+          func rss()map[string]int64{b,e:=os.ReadFile("/proc/self/status");must(e);out:=map[string]int64{};for _,l:=range strings.Split(string(b),"\n"){f:=strings.Fields(l);if len(f)>=2&&(f[0]=="VmRSS:"||f[0]=="VmHWM:"){n,e:=strconv.ParseInt(f[1],10,64);must(e);out[f[0]]=n}};return out}
+          func stats(c *counter,start float64)map[string]any{m:=rss();return map[string]any{"sent":c.sent.Load(),"received":c.received.Load(),"connections":c.connections.Load(),"handshakes":c.handshakes.Load(),"cpu_ms":cpu()-start,"rss_kib":m["VmRSS:"],"peak_rss_kib":m["VmHWM:"]}}
+          func server(dir string){
+            var c counter;var hits,allows,denies atomic.Int64;var grant atomic.Bool;grant.Store(true)
+            l,e:=net.Listen("tcp","127.0.0.1:0");must(e)
+            cfg:=tlsConfig(dir,true,&c)
+            srv:=&http.Server{ReadHeaderTimeout:5*time.Second,IdleTimeout:20*time.Second,Handler:http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+              hits.Add(1)
+              ok:=r.Method=="GET"&&r.URL.Path=="/"&&r.TLS!=nil&&len(r.TLS.VerifiedChains)>0
+              if ok{leaf:=r.TLS.VerifiedChains[0][0];ok=len(leaf.URIs)==1&&leaf.URIs[0].String()==principal&&grant.Load()}
+              if !ok{denies.Add(1);w.WriteHeader(403);return}
+              allows.Add(1);w.Header().Set("Content-Length",strconv.Itoa(len(payload)));io.WriteString(w,payload)
+            })}
+            start:=cpu()
+            done:=make(chan error,1)
+            go func(){done<-srv.Serve(tls.NewListener(countedListener{l,&c},cfg))}()
+            output(map[string]any{"kind":"ready","url":"https://"+l.Addr().String()})
+            sc:=bufio.NewScanner(os.Stdin)
+            for sc.Scan(){switch sc.Text(){case "revoke":grant.Store(false);output(map[string]string{"kind":"ack","state":"revoked"})
+            case "grant":grant.Store(true);output(map[string]string{"kind":"ack","state":"granted"})
+            case "finish":
+              ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);must(srv.Shutdown(ctx));cancel()
+              require(<-done==http.ErrServerClosed,"server did not stop")
+              s:=stats(&c,start);s["kind"]="server";s["hits"]=hits.Load();s["allows"]=allows.Load();s["denies"]=denies.Load();output(s);return
+            default:panic("unexpected controller command")}}
+            panic("controller disappeared")
+          }
+          func transport(dir string,fresh bool,c *counter)*http.Transport{
+            dialer:=&net.Dialer{Timeout:5*time.Second}
+            return &http.Transport{TLSClientConfig:tlsConfig(dir,false,c),TLSHandshakeTimeout:5*time.Second,DisableKeepAlives:fresh,MaxConnsPerHost:1,MaxIdleConnsPerHost:1,IdleConnTimeout:15*time.Second,ForceAttemptHTTP2:false,DialContext:func(ctx context.Context,network,addr string)(net.Conn,error){
+              raw,e:=dialer.DialContext(ctx,network,addr);if e!=nil{return nil,e};c.connections.Add(1);return countedConn{raw,c},nil}}
+          }
+          func request(client *http.Client,target string,want int)float64{
+            start:=time.Now()
+            resp,e:=client.Get(target);must(e)
+            body,e:=io.ReadAll(io.LimitReader(resp.Body,1024));must(e);must(resp.Body.Close())
+            require(resp.StatusCode==want,"unexpected status "+strconv.Itoa(resp.StatusCode))
+            if want==200{require(string(body)==payload,"wrong payload")}
+            return float64(time.Since(start).Nanoseconds())/1e6
+          }
+          func pct(a []float64,p int)float64{i:=(len(a)*p+99)/100-1;if i<0{i=0};return a[i]}
+          func bench(dir,target,mode string,workers,n int){
+            var c counter;require(n%workers==0,"divisibility")
+            fresh:=mode=="fresh";require(fresh||mode=="reuse","mode")
+            times:=make([]float64,n);startCPU:=cpu();start:=time.Now()
+            var wg sync.WaitGroup;ready:=make(chan struct{})
+            for w:=0;w<workers;w++{wg.Add(1);go func(w int){defer wg.Done();t:=transport(dir,fresh,&c);defer t.CloseIdleConnections();client:=&http.Client{Transport:t,Timeout:10*time.Second};<-ready
+              for i:=0;i<n/workers;i++{times[w*(n/workers)+i]=request(client,target,200)}}(w)}
+            close(ready);wg.Wait()
+            elapsed:=time.Since(start).Seconds();sort.Float64s(times)
+            want:=int64(workers);if fresh{want=int64(n)}
+            require(c.connections.Load()==want&&c.handshakes.Load()==want,"connection count")
+            m:=stats(&c,startCPU);m["kind"]="client";m["requests"]=n;m["workers"]=workers;m["mode"]=mode;m["elapsed_ms"]=elapsed*1000;m["requests_per_second"]=float64(n)/elapsed;m["p50_ms"]=pct(times,50);m["p95_ms"]=pct(times,95);m["p99_ms"]=pct(times,99);output(m)
+          }
+          func revocation(dir,target string){
+            var c counter;t:=transport(dir,false,&c);defer t.CloseIdleConnections()
+            client:=&http.Client{Transport:t,Timeout:10*time.Second};sc:=bufio.NewScanner(os.Stdin)
+            request(client,target,200);output(map[string]any{"kind":"phase","status":200})
+            require(sc.Scan()&&sc.Text()=="next","controller");request(client,target,403);output(map[string]any{"kind":"phase","status":403})
+            require(sc.Scan()&&sc.Text()=="next","controller");request(client,target,200)
+            require(c.connections.Load()==1&&c.handshakes.Load()==1,"not same connection")
+            t.CloseIdleConnections();output(map[string]any{"kind":"revocation","status":200,"connections":c.connections.Load(),"handshakes":c.handshakes.Load(),"passed":true})
+          }
+          func main(){a:=os.Args;switch a[1]{case "gen":generate(a[2]);case "server":server(a[2]);case "bench":w,e:=strconv.Atoi(a[5]);must(e);n,e:=strconv.Atoi(a[6]);must(e);bench(a[2],a[3],a[4],w,n);case "revocation":revocation(a[2],a[3]);default:fmt.Fprintln(os.Stderr,"invalid mode");os.Exit(2)}}
+          GO
+          gofmt -w probe.go
+          go vet probe.go
+          go build -trimpath -o probe probe.go
+          python3 - <<'PY'
+          import contextlib,itertools,json,os,pathlib,platform,queue,random,subprocess,threading,time
+          root=pathlib.Path.cwd()
+          binary=root/"probe"
+          def emit(**kw):print(json.dumps(kw,sort_keys=True),flush=True)
+          subprocess.run([binary,"gen",root],check=True,timeout=10)
+          class Process:
+              def __init__(self,*args):
+                  self.p=subprocess.Popen([binary,*map(str,args)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+                  self.rows=queue.Queue()
+                  def consume():
+                      for line in self.p.stdout:self.rows.put(line)
+                      self.rows.put(None)
+                  self.t=threading.Thread(target=consume);self.t.start()
+              def read(self,kind):
+                  line=self.rows.get(timeout=25)
+                  assert line is not None,("process ended",self.p.poll())
+                  row=json.loads(line);assert row["kind"]==kind,row
+                  return row
+              def send(self,s):self.p.stdin.write(s+"\n");self.p.stdin.flush()
+              def close(self):
+                  if self.p.poll() is None:self.p.kill()
+                  self.p.wait(timeout=5);self.t.join(5)
+                  assert not self.t.is_alive()
+                  self.p.stdin.close();self.p.stdout.close();self.p.stderr.close()
+              def finish(self):
+                  self.p.wait(timeout=8);assert self.p.returncode==0
+          @contextlib.contextmanager
+          def process(*args):
+              p=Process(*args)
+              try:yield p
+              finally:p.close()
+          def cell(block,mode,workers):
+              with process("server",root) as s:
+                  endpoint=s.read("ready")["url"]
+                  c=subprocess.run([binary,"bench",root,endpoint,mode,str(workers),"128"],capture_output=True,text=True,timeout=45,check=True)
+                  client=json.loads(c.stdout);assert client["kind"]=="client"
+                  s.send("finish");server=s.read("server");s.finish()
+              expected=128 if mode=="fresh" else workers
+              assert server["hits"]==128 and server["allows"]==128 and server["denies"]==0
+              assert server["handshakes"]==client["handshakes"]==server["connections"]==client["connections"]==expected
+              for result in (client,server):
+                  assert result["sent"]>0 and result["received"]>0 and result["cpu_ms"]>=0 and result["rss_kib"]>0 and result["peak_rss_kib"]>=result["rss_kib"]
+              assert 0<client["p50_ms"]<=client["p95_ms"]<=client["p99_ms"]
+              emit(kind="case",block=block,mode=mode,workers=workers,client=client,server=server,passed=True)
+          emit(kind="environment",arch=platform.machine(),go_arch=os.environ["EXPECTED_ARCH"],requests_per_cell=128)
+          rng=random.Random("tls-cost:"+platform.machine())
+          count=0
+          for block in range(1,4):
+              cells=list(itertools.product(("fresh","reuse"),(1,8)));rng.shuffle(cells)
+              for mode,workers in cells:cell(block,mode,workers);count+=1
+          with process("server",root) as s:
+              endpoint=s.read("ready")["url"]
+              with process("revocation",root,endpoint) as c:
+                  assert c.read("phase")["status"]==200
+                  s.send("revoke");assert s.read("ack")["state"]=="revoked"
+                  c.send("next");assert c.read("phase")["status"]==403
+                  s.send("grant");assert s.read("ack")["state"]=="granted"
+                  c.send("next");rec=c.read("revocation");c.finish()
+                  assert rec["status"]==200 and rec["handshakes"]==rec["connections"]==1 and rec["passed"]
+              s.send("finish");server=s.read("server");s.finish()
+          assert server["hits"]==3 and server["allows"]==2 and server["denies"]==1 and server["handshakes"]==server["connections"]==1
+          emit(kind="control",name="same-tls-connection-grant-revoke-grant",statuses=[200,403,200],connections=1,handshakes=1,passed=True)
+          assert count==12
+          emit(kind="summary",cells=count,requests=count*128,controls=1,process_cleanup=True,passed=True)
+          PY
