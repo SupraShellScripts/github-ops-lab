@@ -30,11 +30,19 @@ reset();scene=load(source);before,start,end=inspect(scene)
 # Export the unaltered imported fixture before adding a review camera.
 scene.frame_start=math.floor(start);scene.frame_end=math.ceil(end);scene.frame_set(math.floor(start)); target=out/'roundtrip.glb';kw={'filepath':str(target),'export_format':'GLB','export_animations':True}
 props=bpy.ops.export_scene.gltf.get_rna_type().properties
-if 'export_animation_mode' in props:
-    modes={v.identifier for v in props['export_animation_mode'].enum_items}
-    if 'SCENE' in modes:kw['export_animation_mode']='SCENE'
+# Blender 4.0 documented Active Actions merged mode. One synchronized clip is
+# a hard interchange requirement; a split export is a failed result.
+kw['export_animation_mode']='ACTIVE_ACTIONS'
+kw['export_nla_strips_merged_animation_name']='Cycle'
 if 'export_frame_range' in props:kw['export_frame_range']=True
+print('EXPORT_OPTIONS',kw,flush=True)
 assert 'FINISHED' in bpy.ops.export_scene.gltf(**kw)
+import struct
+raw=target.read_bytes();doc=json.loads(raw[20:20+struct.unpack_from('<I',raw,12)[0]])
+clips=doc.get('animations',[])
+channels=[(doc['nodes'][ch['target']['node']].get('name'),ch['target']['path']) for clip in clips for ch in clip['channels']]
+(out/'export_clip_inventory.json').write_text(json.dumps({'clip_count':len(clips),'clip_names':[x.get('name') for x in clips],'channels':channels},indent=2)+'\n')
+assert len(clips)==1 and ('HingePivot','rotation') in channels and ('SlidePanel','translation') in channels,channels
 reset();scene=load(target);after,start,end=inspect(scene)
 maxerr=max(abs(a-b) for p,q in zip(before,after) for k in ('anchor','arm','slide') for a,b in zip(p[k],q[k]));assert maxerr<1e-3,maxerr
 (out/'blender_receipt.json').write_text(json.dumps({'grade':'NATIVE_SYNTHETIC_GLTF_ROUNDTRIP','version':bpy.app.version_string,'input_sha256':sha(source),'output_sha256':sha(target),'poses_before':before,'poses_after':after,'max_coordinate_error':maxerr},indent=2)+'\n')

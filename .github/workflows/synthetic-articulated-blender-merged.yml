@@ -1,0 +1,58 @@
+name: Synthetic articulated Blender synchronized clip qualification
+on:
+  push:
+    branches: [experiment/synthetic-articulated-blender-merged-20261204]
+    paths: ['.github/workflows/synthetic-articulated-blender-merged.yml']
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-articulated-blender-merged-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  blender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Prepare bounded native toolchain and fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/blender-fixture"
+          sudo apt-get update -qq
+          candidate=$(apt-cache policy blender | awk '/Candidate:/ {print $2; exit}')
+          test -n "$candidate" && test "$candidate" != '(none)'
+          sudo apt-get install -y --no-install-recommends "blender=$candidate" python3-numpy xvfb xauth ffmpeg
+          { blender --version; dpkg-query -W blender; sha256sum "$(command -v blender)"; } > "$RUNNER_TEMP/blender-fixture/toolchain.txt"
+          blender -b --factory-startup --python-exit-code 1 --python-expr 'import sys,numpy; print("NATIVE_NUMPY="+numpy.__version__,sys.version)' | tee "$RUNNER_TEMP/blender-fixture/numpy-preflight.txt"
+          python3 experiments/articulated-fixture/generate.py "$RUNNER_TEMP/blender-fixture/fixture.glb"
+          echo '5d500f4380b0635e8abf7a60d030f3285d608dec8bd4f15a019a0fdd6db64f28  fixture.glb' | (cd "$RUNNER_TEMP/blender-fixture"; sha256sum -c -)
+      - name: Native import, pose checks, round trip and rendered animation
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/blender-fixture"
+          xvfb-run -a blender -b --factory-startup --python-exit-code 1 --python experiments/articulated-fixture/blender_probe.py -- "$out"
+          ffmpeg -hide_banner -loglevel error -y -framerate 12 -i "$out/frame_%03d.png" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$out/mechanism.mp4"
+          ffmpeg -v error -i "$out/mechanism.mp4" -f null -
+          sha256sum "$out/fixture.glb" "$out/roundtrip.glb" "$out/mechanism.mp4"
+      - name: Retain synthetic native evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: synthetic-blender
+          path: |
+            ${{ runner.temp }}/blender-fixture/*.json
+            ${{ runner.temp }}/blender-fixture/*.glb
+            ${{ runner.temp }}/blender-fixture/*.txt
+            ${{ runner.temp }}/blender-fixture/*.mp4
+            ${{ runner.temp }}/blender-fixture/frame_000.png
+            ${{ runner.temp }}/blender-fixture/frame_012.png
+            ${{ runner.temp }}/blender-fixture/frame_024.png
+          if-no-files-found: warn
+          retention-days: 7
