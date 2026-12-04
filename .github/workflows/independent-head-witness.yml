@@ -1,0 +1,210 @@
+name: Independent signed recovery witness
+on:
+  push:
+    branches: [experiment/independent-head-witness-20261204]
+    paths: [.github/workflows/independent-head-witness.yml]
+permissions: {}
+jobs:
+  freshness:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - name: Challenge signed revision observer using synthetic identities
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          umask 077
+          openssl version
+          d=$(mktemp -d ./signed-witness.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          cat > trial.py <<'PY'
+          import base64, contextlib, http.client, http.server, itertools, json, pathlib, platform
+          import random, secrets, sqlite3, subprocess, tempfile, threading, time, sys, queue
+
+          def emit(**kw): print(json.dumps(kw,sort_keys=True),flush=True)
+          def openssl(*args,check=True):
+              return subprocess.run(["openssl",*map(str,args)],capture_output=True,check=check,timeout=5)
+          def create_key(root,name):
+              private=root/(name+".key")
+              public=root/(name+".pub")
+              openssl("genpkey","-algorithm","ED25519","-out",private)
+              openssl("pkey","-in",private,"-pubout","-out",public)
+              assert private.stat().st_mode & 0o077==0
+              return private,public
+          def encode(x):
+              return json.dumps(x,sort_keys=True,separators=(",",":")).encode()
+          def sign(root,key,body):
+              with tempfile.TemporaryDirectory(dir=root) as d:
+                  p=pathlib.Path(d)
+                  (p/"body").write_bytes(body)
+                  openssl("pkeyutl","-sign","-rawin","-inkey",key,"-in",p/"body","-out",p/"sig")
+                  return (p/"sig").read_bytes()
+          def verify(root,key,body,sig):
+              with tempfile.TemporaryDirectory(dir=root) as d:
+                  p=pathlib.Path(d)
+                  (p/"body").write_bytes(body);(p/"sig").write_bytes(sig)
+                  return openssl("pkeyutl","-verify","-rawin","-pubin","-inkey",key,"-in",p/"body","-sigfile",p/"sig",check=False).returncode==0
+          def db(root,name,rev,grant):
+              p=root/name
+              with contextlib.closing(sqlite3.connect(p)) as c:
+                  with c:
+                      c.execute("PRAGMA synchronous=FULL")
+                      c.execute("CREATE TABLE state(revision INTEGER, grant INTEGER)")
+                      c.execute("INSERT INTO state VALUES(?,?)",(rev,grant))
+              return p
+          def read(p):
+              with contextlib.closing(sqlite3.connect(p)) as c:
+                  return c.execute("SELECT revision,grant FROM state").fetchone()
+          def record(root,scope,nonce,rev,issued,expires,key):
+              fields={"schema":"fixture-head/v1","scope":scope,"nonce":nonce,"revision":rev,"issued":issued,"expires":expires}
+              body=encode(fields)
+              return {"body":base64.b64encode(body).decode(),"sig":base64.b64encode(sign(root,key,body)).decode()}
+          def validate(root,public,response,scope,nonce,now,snapshot):
+              if response is None: return "unavailable",False
+              try:
+                  body=base64.b64decode(response["body"],validate=True)
+                  sig=base64.b64decode(response["sig"],validate=True)
+                  data=json.loads(body)
+                  if set(data)!={"schema","scope","nonce","revision","issued","expires"} or data["schema"]!="fixture-head/v1":
+                      return "shape",False
+                  if not verify(root,public,body,sig): return "signature",False
+                  if data["scope"]!=scope: return "scope",False
+                  if data["nonce"]!=nonce: return "nonce",False
+                  if any(type(data[k]) is not int for k in ("revision","issued","expires")): return "shape",False
+                  if not data["issued"]<=now<data["expires"] or data["expires"]-data["issued"]>30: return "time",False
+                  if data["revision"]!=snapshot: return "revision",False
+                  return "accepted",True
+              except (ValueError,TypeError,KeyError): return "shape",False
+          def snapshot_pair(root,role):
+              current=db(root,role+"-live.db",1,1)
+              old=root/(role+"-old.db")
+              with contextlib.closing(sqlite3.connect(current)) as c, contextlib.closing(sqlite3.connect(old)) as s:
+                  c.backup(s)
+                  with c:
+                      c.execute("PRAGMA synchronous=FULL")
+                      c.execute("UPDATE state SET revision=2,grant=0")
+              assert read(old)==(1,1) and read(current)==(2,0)
+              return {"old":old,"current":current}
+
+          def worker(key,store,scope):
+              root=pathlib.Path(store).parent
+              key=pathlib.Path(key)
+              class Observer(http.server.BaseHTTPRequestHandler):
+                  def log_message(self,*args): pass
+                  def do_POST(self):
+                      if self.path!="/challenge": self.send_error(404);return
+                      n=int(self.headers["Content-Length"])
+                      assert 0<n<=1024
+                      payload=json.loads(self.rfile.read(n))
+                      nonce=payload["nonce"]
+                      assert isinstance(nonce,str) and len(nonce)==32
+                      revision,_=read(store)
+                      now=int(time.time())
+                      response=record(root,scope,nonce,revision,now,now+30,key)
+                      self.send_response(200);self.end_headers();self.wfile.write(encode(response))
+              server=http.server.HTTPServer(("127.0.0.1",0),Observer)
+              print("READY "+str(server.server_port),flush=True)
+              server.serve_forever()
+
+          def stop(p,t):
+              if p.poll() is None: p.kill()
+              p.wait(timeout=5);t.join(5);p.stdout.close()
+              assert p.returncode==-9 and not t.is_alive()
+
+          def start_worker(key,store,scope):
+              p=subprocess.Popen([sys.executable,"-u",__file__,"worker",str(key),str(store),scope],
+                                 stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+              lines=queue.Queue()
+              def consume():
+                  for line in p.stdout: lines.put(line.strip())
+                  lines.put(None)
+              t=threading.Thread(target=consume);t.start()
+              try:
+                  line=lines.get(timeout=10)
+                  assert line is not None and line.startswith("READY "),line
+                  return p,t,int(line.split()[1])
+              except BaseException:
+                  stop(p,t);raise
+
+          @contextlib.contextmanager
+          def authority(key,stores,scope,mode):
+              p,t,port=start_worker(key,stores["current" if mode=="stopped" else mode],scope)
+              stopped=False
+              try:
+                  if mode=="stopped":
+                      stop(p,t);stopped=True
+                  yield port
+              finally:
+                  if not stopped: stop(p,t)
+
+          def fetch(port,nonce):
+              conn=http.client.HTTPConnection("127.0.0.1",port,timeout=2)
+              try:
+                  conn.request("POST","/challenge",body=encode({"nonce":nonce}),headers={"Content-Type":"application/json"})
+                  r=conn.getresponse();assert r.status==200
+                  return json.loads(r.read(16384)),"ok"
+              except ConnectionRefusedError: return None,"connection-refused"
+              finally: conn.close()
+
+          def cell(root,snapshot,observer_mode,witness_mode,block,receiver,observer,witness,okey,opub,wkey,wpub):
+              nonce=secrets.token_hex(16)
+              rev,grant=read(receiver[snapshot])
+              with authority(okey,observer,"fixture/observer",observer_mode) as op, authority(wkey,witness,"fixture/witness",witness_mode) as wp:
+                  ores,ot=fetch(op,nonce)
+                  wres,wt=fetch(wp,nonce)
+                  now=int(time.time())
+                  oreason,oallow=validate(root,opub,ores,"fixture/observer",nonce,now,rev)
+                  wreason,wallow=validate(root,wpub,wres,"fixture/witness",nonce,now,rev)
+                  # Check that a valid response from one authority cannot substitute for the other.
+                  if ores is not None:
+                      wrong_key,wrong_allow=validate(root,wpub,ores,"fixture/witness",nonce,now,rev)
+                      assert wrong_key=="signature" and not wrong_allow
+              expected_o=("unavailable" if observer_mode=="stopped" else "accepted" if observer_mode==snapshot else "revision")
+              expected_w=("unavailable" if witness_mode=="stopped" else "accepted" if witness_mode==snapshot else "revision")
+              assert oreason==expected_o and wreason==expected_w
+              assert ot==("connection-refused" if observer_mode=="stopped" else "ok")
+              assert wt==("connection-refused" if witness_mode=="stopped" else "ok")
+              admitted=oallow and wallow
+              assert admitted==(snapshot==observer_mode==witness_mode)
+              unsafe=bool(admitted and grant)
+              assert unsafe==(snapshot==observer_mode==witness_mode=="old")
+              emit(kind="case",block=block,snapshot=snapshot,observer=observer_mode,witness=witness_mode,
+                   observer_reason=oreason,witness_reason=wreason,observer_transport=ot,witness_transport=wt,
+                   observer_only_allows_revoked=bool(oallow and grant),admitted=admitted,
+                   revoked_allows=unsafe,passed=True)
+
+          if len(sys.argv)>1:
+              assert sys.argv[1]=="worker" and len(sys.argv)==5
+              worker(*sys.argv[2:])
+              raise SystemExit(0)
+
+          arch=platform.machine()
+          emit(kind="environment",arch=arch,python=platform.python_version(),sqlite=sqlite3.sqlite_version)
+          rng=random.Random("independent-witness:"+arch)
+          count=0
+          with tempfile.TemporaryDirectory(prefix="signed-witness-") as directory:
+              root=pathlib.Path(directory)
+              receiver=snapshot_pair(root,"receiver")
+              od=root/"observer";od.mkdir()
+              wd=root/"witness";wd.mkdir()
+              observer=snapshot_pair(od,"observer")
+              witness=snapshot_pair(wd,"witness")
+              okey,opub=create_key(od,"observer")
+              wkey,wpub=create_key(wd,"witness")
+              assert opub.read_bytes()!=wpub.read_bytes()
+              for block in range(1,4):
+                  cells=list(itertools.product(("old","current"),("old","current","stopped"),("old","current","stopped")))
+                  rng.shuffle(cells)
+                  for snapshot,observer_mode,witness_mode in cells:
+                      cell(root,snapshot,observer_mode,witness_mode,block,receiver,observer,witness,okey,opub,wkey,wpub)
+                      count+=1
+          assert not root.exists() and count==54
+          emit(kind="summary",checks=count,cleanup=True,passed=True)
+          PY
+          python3 trial.py
