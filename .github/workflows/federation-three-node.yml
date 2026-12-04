@@ -118,7 +118,7 @@ jobs:
            c:=&http.Client{Transport:tr,Timeout:3*time.Second};b,e:=json.Marshal(Request{target,"g1","read-fixture",intent,payload});must(e)
            r,e:=c.Post("https://"+target+":18443/command","application/json",bytes.NewReader(b));if e!=nil{printJSON(map[string]any{"status":0,"receipt":""});return};defer r.Body.Close();out,e:=io.ReadAll(io.LimitReader(r.Body,128));must(e);printJSON(map[string]any{"status":r.StatusCode,"receipt":string(out)})
           }
-          func main(){os.Umask(0077);a:=os.Args[1:];if len(a)<1{panic("usage")};switch a[0]{
+          func main(){syscall.Umask(0077);a:=os.Args[1:];if len(a)<1{panic("usage")};switch a[0]{
            case "serve":valid(a[1]);serve(a[1])
            case "csr":csr(a[1],a[2])
            case "issue":issue(a[1],a[2])
