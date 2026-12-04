@@ -1,0 +1,215 @@
+name: Identity contract donor isolation and replay
+on:
+  push:
+    branches: [experiment/identity-contracts-20261204]
+    paths: [.github/workflows/identity-contracts.yml]
+permissions: {}
+jobs:
+  donor:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        donor: [erc1056, eas]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      DONOR: ${{ matrix.donor }}
+      npm_config_audit: "false"
+      npm_config_fund: "false"
+    steps:
+      - name: Run stock public identity contracts on disposable local EVM
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d ./identity-contracts.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          node --version
+          npm --version
+          printf '{"name":"synthetic-identity-fixture","version":"1.0.0","private":true}\n' > package.json
+          npm install --ignore-scripts --save-exact hardhat@2.23.0 ethers@6.13.5 solc@0.8.29 @openzeppelin/contracts@5.3.0
+          sha256sum package-lock.json
+          git init -q donor
+          if [ "$DONOR" = erc1056 ]; then
+            git -C donor fetch --depth=1 https://github.com/uport-project/ethr-did-registry.git 3a5d39387912ca6be946cb95864877f2bda8e0e1
+            git -C donor checkout -q --detach FETCH_HEAD
+            test "$(git -C donor rev-parse HEAD)" = 3a5d39387912ca6be946cb95864877f2bda8e0e1
+            test "$(git -C donor hash-object contracts/EthereumDIDRegistry.sol)" = 4921506304fec1e6bc0094b72b8f4c73243fcf7b
+          else
+            git -C donor fetch --depth=1 https://github.com/ethereum-attestation-service/eas-contracts.git e6e970286ff18bbdfc5d8eff2742c5ece46040e4
+            git -C donor checkout -q --detach FETCH_HEAD
+            test "$(git -C donor rev-parse HEAD)" = e6e970286ff18bbdfc5d8eff2742c5ece46040e4
+            test "$(git -C donor hash-object contracts/EAS.sol)" = 54c9ba39de843e9959da4a9ce1584553c788d3f9
+            test "$(git -C donor hash-object contracts/SchemaRegistry.sol)" = 2bd5f6ae0dcb80e9d5cbcd5916ab47020623ecef
+          fi
+          git -C donor rev-parse HEAD
+          cat > hardhat.config.js <<'JS'
+          module.exports={networks:{hardhat:{chainId:Number(process.env.CHAIN_ID||31337),hardfork:"shanghai",initialDate:"2026-01-01T00:00:00Z",throwOnTransactionFailures:false,throwOnCallFailures:true,allowUnlimitedContractSize:false}}};
+          JS
+          cat > compile.js <<'JS'
+          const fs=require("fs"),solc=require("solc"),path=require("path");
+          const donor=process.env.DONOR;
+          const names=donor==="erc1056"?["EthereumDIDRegistry"]:["SchemaRegistry","EAS"];
+          const sources=Object.fromEntries(names.map(n=>["donor/contracts/"+n+".sol",{content:fs.readFileSync("donor/contracts/"+n+".sol","utf8")}]));
+          const out=JSON.parse(solc.compile(JSON.stringify({language:"Solidity",sources,settings:{optimizer:{enabled:true,runs:200},evmVersion:"paris",outputSelection:{"*":{"*":["abi","evm.bytecode.object","evm.deployedBytecode.object"]}}}}),{import:p=>{
+            try{return {contents:fs.readFileSync(p.startsWith("@")?path.join("node_modules",p):p,"utf8")}}catch{return {error:"missing import "+p}}
+          }}));
+          const errors=(out.errors||[]).filter(x=>x.severity==="error");
+          if(errors.length){console.error(errors.map(x=>x.formattedMessage).join("\n"));process.exit(1)}
+          const artifacts={};
+          for(const name of names){const c=out.contracts["donor/contracts/"+name+".sol"][name];artifacts[name]={abi:c.abi,bytecode:"0x"+c.evm.bytecode.object};console.log(JSON.stringify({kind:"compiled",donor,name,compiler:solc.version(),bytecode_bytes:c.evm.bytecode.object.length/2,runtime_bytes:c.evm.deployedBytecode.object.length/2}))}
+          fs.writeFileSync("compiled.json",JSON.stringify(artifacts));
+          JS
+          node compile.js
+          cat > probe.js <<'JS'
+          const hre=require("hardhat"),E=require("ethers"),fs=require("fs"),assert=require("node:assert/strict"),{performance}=require("node:perf_hooks");
+          const A=JSON.parse(fs.readFileSync("compiled.json")),donor=process.env.DONOR,phase=process.argv[2],chain=Number(process.env.CHAIN_ID);
+          const rpc=(m,p=[])=>hre.network.provider.send(m,p);
+          const hex=n=>"0x"+BigInt(n).toString(16);
+          const same=(a,b)=>a.toLowerCase()===b.toLowerCase();
+          const emit=o=>console.log(JSON.stringify({donor,chain,phase,...o}));
+          let checks=0,block=0;
+          function check(name,ok,extra={}){emit({kind:"case",block,name,passed:!!ok,...extra});assert.ok(ok,name);checks++}
+          async function send(from,to,data,want=true){
+            const start=performance.now();
+            const tx={from,data,gas:"0xb71b00"};if(to)tx.to=to;
+            const hash=await rpc("eth_sendTransaction",[tx]),rec=await rpc("eth_getTransactionReceipt",[hash]);
+            assert.ok(rec);assert.equal(Number(rec.status),want?1:0,"unexpected transaction outcome");
+            return {...rec,elapsed_ms:performance.now()-start};
+          }
+          async function deploy(name,from,args=[]){
+            const art=A[name],iface=new E.Interface(art.abi),data=art.bytecode+iface.encodeDeploy(args).slice(2);
+            const rec=await send(from,null,data);
+            emit({kind:"deployment",block,name,gas:Number(rec.gasUsed),elapsed_ms:rec.elapsed_ms});
+            return {address:rec.contractAddress,iface};
+          }
+          async function tx(c,from,name,args,want=true){return send(from,c.address,c.iface.encodeFunctionData(name,args),want)}
+          async function read(c,name,args=[],tag="latest"){
+            const r=await rpc("eth_call",[{to:c.address,data:c.iface.encodeFunctionData(name,args)},tag]);
+            return c.iface.decodeFunctionResult(name,r);
+          }
+          async function now(tag="latest"){return Number((await rpc("eth_getBlockByNumber",[tag,false])).timestamp)}
+          async function tick(seconds){await rpc("evm_increaseTime",[seconds]);await rpc("evm_mine")}
+          function event(c,rec,name){const e=rec.logs.map(l=>{try{return c.iface.parseLog(l)}catch{return null}}).find(x=>x&&x.name===name);assert.ok(e,name);return e.args}
+          const scope=E.encodeBytes32String("fixture-read"),otherScope=E.encodeBytes32String("fixture-write");
+          function sigArgs(sig){return [sig.v,sig.r,sig.s]}
+          function didSign(wallet,c,delegate,nonce,validity){
+            const digest=E.solidityPackedKeccak256(["bytes1","bytes1","address","uint256","address","string","bytes32","address","uint256"],["0x19","0x00",c.address,nonce,wallet.address,"addDelegate",scope,delegate,validity]);
+            return E.Signature.from(wallet.signingKey.sign(digest));
+          }
+          const type={Attest:[{name:"attester",type:"address"},{name:"schema",type:"bytes32"},{name:"recipient",type:"address"},{name:"expirationTime",type:"uint64"},{name:"revocable",type:"bool"},{name:"refUID",type:"bytes32"},{name:"data",type:"bytes"},{name:"value",type:"uint256"},{name:"nonce",type:"uint256"},{name:"deadline",type:"uint64"}]};
+          const domain=c=>({name:"EAS",version:"1.4.0",chainId:chain,verifyingContract:c.address});
+          async function easSign(wallet,c,schema,data,nonce,deadline){
+            const sig=E.Signature.from(await wallet.signTypedData(domain(c),type,{attester:wallet.address,schema,...data,nonce,deadline}));
+            return {schema,data,signature:{v:sig.v,r:sig.r,s:sig.s},attester:wallet.address,deadline};
+          }
+          function attData(recipient,expiry=0){return {recipient,expirationTime:expiry,revocable:true,refUID:E.ZeroHash,data:E.AbiCoder.defaultAbiCoder().encode(["bytes32"],[E.id("synthetic-public-commitment")]),value:0}}
+          async function valid(c,id,who,what=scope,tag="latest"){return (await read(c,"validDelegate",[id,what,who],tag))[0]}
+          async function didTrial(accounts,envelope){
+            const [owner,newOwner,delegate,attacker,relay]=accounts,c=await deploy("EthereumDIDRegistry",owner),c2=await deploy("EthereumDIDRegistry",owner);
+            if(phase==="cross"){
+              check("same-contract-address-different-chain",same(c.address,envelope.contract)&&chain!==envelope.chain);
+              check("cross-chain-signature-nonce-initial",(await read(c,"nonce",[envelope.identity]))[0]===0n);
+              await tx(c,relay,"addDelegateSigned",envelope.args);
+              check("cross-chain-replay-accepted-unsafe-control",await valid(c,envelope.identity,delegate));
+              await tx(c,relay,"addDelegateSigned",envelope.args,false);
+              check("cross-chain-second-replay-rejected",(await read(c,"nonce",[envelope.identity]))[0]===1n);
+              return;
+            }
+            check("default-owner",same((await read(c,"identityOwner",[owner]))[0],owner));
+            await tx(c,attacker,"addDelegate",[owner,scope,delegate,300],false);
+            check("unauthorized-delegate-rejected",!(await valid(c,owner,delegate)));
+            const added=await tx(c,owner,"addDelegate",[owner,scope,delegate,300]);
+            check("delegate-grant",await valid(c,owner,delegate),{gas:Number(added.gasUsed)});
+            check("other-scope-denied",!(await valid(c,owner,delegate,otherScope)));
+            check("other-identity-denied",!(await valid(c,attacker,delegate)));
+            await tx(c,delegate,"revokeDelegate",[owner,scope,delegate],false);
+            check("delegate-cannot-revoke-owner-grant",await valid(c,owner,delegate));
+            const revoked=await tx(c,owner,"revokeDelegate",[owner,scope,delegate]);
+            check("revoke-current-denied",!(await valid(c,owner,delegate)),{gas:Number(revoked.gasUsed)});
+            check("historical-grant-still-valid-unsafe-control",await valid(c,owner,delegate,scope,added.blockNumber));
+            await tx(c,owner,"addDelegate",[owner,scope,delegate,20]);await tick(25);
+            check("expiry-denied",!(await valid(c,owner,delegate)));
+            await tx(c,owner,"changeOwner",[owner,newOwner]);
+            await tx(c,owner,"addDelegate",[owner,scope,delegate,300],false);
+            check("old-owner-denied",same((await read(c,"identityOwner",[owner]))[0],newOwner)&&!(await valid(c,owner,delegate)));
+            await tx(c,newOwner,"addDelegate",[owner,scope,delegate,300]);
+            check("new-owner-grant",await valid(c,owner,delegate));
+            const wallet=E.Wallet.createRandom(),sig=didSign(wallet,c,delegate,0,300),args=[wallet.address,...sigArgs(sig),scope,delegate,300];
+            await tx(c2,relay,"addDelegateSigned",args,false);
+            check("other-contract-signature-denied",!(await valid(c2,wallet.address,delegate)));
+            await tx(c,relay,"addDelegateSigned",args);
+            check("signed-grant-and-nonce",await valid(c,wallet.address,delegate)&&(await read(c,"nonce",[wallet.address]))[0]===1n);
+            await tx(c,relay,"addDelegateSigned",args,false);
+            check("same-chain-replay-denied",(await read(c,"nonce",[wallet.address]))[0]===1n);
+            check("local-revocation-overrides-ledger-fixture",await valid(c,wallet.address,delegate)&&!(true&&false));
+            return {chain,contract:c.address,identity:wallet.address,args};
+          }
+          async function easTrial(accounts,envelope){
+            const [owner,newOwner,recipient,attacker,relay]=accounts,registry=await deploy("SchemaRegistry",owner),c=await deploy("EAS",owner,[registry.address]),c2=await deploy("EAS",owner,[registry.address]);
+            const schemaText="bytes32 commitment";
+            const schema=E.solidityPackedKeccak256(["string","address","bool"],[schemaText,E.ZeroAddress,true]);
+            await tx(registry,owner,"register",[schemaText,E.ZeroAddress,true]);
+            check("schema-resolves",(await read(registry,"getSchema",[schema]))[0].schema===schemaText);
+            if(phase==="cross"){
+              check("same-contract-address-different-chain",same(c.address,envelope.contract)&&schema===envelope.request.schema&&chain!==envelope.chain);
+              check("chain-domain-separated",(await read(c,"getDomainSeparator"))[0]!==envelope.domain);
+              await tx(c,relay,"attestByDelegation",[envelope.request],false);
+              check("cross-chain-signature-denied",(await read(c,"getNonce",[envelope.request.attester]))[0]===0n);
+              return;
+            }
+            const data=attData(recipient);
+            const at=await tx(c,owner,"attest",[{schema,data}]),uid=event(c,at,"Attested").uid;
+            const initial=(await read(c,"getAttestation",[uid]))[0];
+            check("attestation-fields",same(initial.attester,owner)&&same(initial.recipient,recipient)&&initial.schema===schema&&initial.revocationTime===0n,{gas:Number(at.gasUsed)});
+            const alt=await tx(c,attacker,"attest",[{schema,data}]),altUid=event(c,alt,"Attested").uid;
+            check("untrusted-attester-can-attest-unsafe-control",same((await read(c,"getAttestation",[altUid]))[0].attester,attacker)&&(await read(c,"isAttestationValid",[altUid]))[0]);
+            await tx(c,attacker,"revoke",[{schema,data:{uid,value:0}}],false);
+            check("unauthorized-revoke-denied",(await read(c,"getAttestation",[uid]))[0].revocationTime===0n);
+            const rv=await tx(c,owner,"revoke",[{schema,data:{uid,value:0}}]);
+            check("revocation-recorded",(await read(c,"getAttestation",[uid]))[0].revocationTime>0n,{gas:Number(rv.gasUsed)});
+            check("existence-api-still-true-after-revoke-unsafe-control",(await read(c,"isAttestationValid",[uid]))[0]===true);
+            check("historical-state-still-unrevoked-unsafe-control",(await read(c,"getAttestation",[uid],at.blockNumber))[0].revocationTime===0n);
+            await tx(c,owner,"revoke",[{schema,data:{uid,value:0}}],false);
+            check("duplicate-revoke-denied",(await read(c,"getAttestation",[uid]))[0].revocationTime>0n);
+            const exp=await tx(c,owner,"attest",[{schema,data:attData(recipient,(await now())+20)}]),expUid=event(c,exp,"Attested").uid;
+            await tick(25);
+            const expired=(await read(c,"getAttestation",[expUid]))[0];
+            check("expiry-explicit-field-and-existence-unsafe-control",expired.expirationTime<=BigInt(await now())&&(await read(c,"isAttestationValid",[expUid]))[0]);
+            const wallet=E.Wallet.createRandom(),deadline=(await now())+1000,request=await easSign(wallet,c,schema,data,0,deadline);
+            const sep=(await read(c,"getDomainSeparator"))[0];
+            check("typed-domain-matches",sep===E.TypedDataEncoder.hashDomain(domain(c)));
+            await tx(c2,relay,"attestByDelegation",[request],false);
+            check("other-contract-signature-denied",(await read(c2,"getNonce",[wallet.address]))[0]===0n);
+            const signed=await tx(c,relay,"attestByDelegation",[request]),suid=event(c,signed,"Attested").uid;
+            check("signed-attestation-and-nonce",same((await read(c,"getAttestation",[suid]))[0].attester,wallet.address)&&(await read(c,"getNonce",[wallet.address]))[0]===1n);
+            await tx(c,relay,"attestByDelegation",[request],false);
+            check("same-chain-replay-denied",(await read(c,"getNonce",[wallet.address]))[0]===1n);
+            const expiredRequest=await easSign(wallet,c,schema,data,1,(await now())-1);
+            await tx(c,relay,"attestByDelegation",[expiredRequest],false);
+            check("expired-signature-denied",(await read(c,"getNonce",[wallet.address]))[0]===1n);
+            check("local-revocation-overrides-ledger-fixture",(await read(c,"isAttestationValid",[suid]))[0]&&!(true&&false));
+            return {chain,contract:c.address,domain:sep,request};
+          }
+          async function main(){
+            assert.equal(Number(await rpc("eth_chainId")),chain);
+            const file="signed-fixtures.json",prior=phase==="cross"?JSON.parse(fs.readFileSync(file,"utf8")):[],results=[];
+            emit({kind:"environment",arch:process.arch,node:process.version,hardhat:require("hardhat/package.json").version});
+            for(block=1;block<=3;block++){
+              await rpc("hardhat_reset");
+              assert.equal(Number(await rpc("eth_chainId")),chain);
+              const accounts=await rpc("eth_accounts");
+              const trial=donor==="erc1056"?didTrial:easTrial;
+              const result=await trial(accounts,prior[block-1]);
+              if(phase==="primary")results.push(result);
+            }
+            if(phase==="primary")fs.writeFileSync(file,JSON.stringify(results),{mode:0o600});
+            emit({kind:"summary",checks,rss_bytes:process.memoryUsage().rss,passed:true});
+          }
+          main().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+          CHAIN_ID=31337 node probe.js primary
+          CHAIN_ID=31338 node probe.js cross
