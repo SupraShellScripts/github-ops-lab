@@ -1,0 +1,288 @@
+name: Receiver-issued federation credential lifecycle
+on:
+  push:
+    branches: [experiment/receiver-issued-federation-20261204]
+    paths: [.github/workflows/receiver-issued-federation.yml]
+permissions: {}
+jobs:
+  receiver-graph:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - name: Run real TLS receiver processes and durable grant lifecycle
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./receiver-graph.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          cat > probe.py <<'PY'
+          import hashlib, http.client, http.server, json, os, pathlib, random, secrets, socket, sqlite3, ssl, subprocess, sys, tempfile, time
+          
+          def emit(**v): print(json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*args, expected=0):
+              p=subprocess.run(args,capture_output=True,timeout=12)
+              if p.returncode!=expected: raise RuntimeError(f'{args[0]} {args[1]} exit={p.returncode}, expected={expected}')
+              return p.stdout
+          def db(node):
+              c=sqlite3.connect(node/'state.db',timeout=3,isolation_level=None)
+              c.execute('PRAGMA synchronous=FULL')
+              return c
+          def fingerprint(cert):
+              return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+          def initialize(node):
+              node.mkdir(mode=0o700)
+              cmd('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes','-days','1','-subj','/CN=fixture-'+node.name,
+                  '-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',str(node/'ca.key'),'-out',str(node/'ca.pem'))
+              issue_key(node,'server')
+              sign(node,node/'server.csr',node/'server.pem','serverAuth','IP:127.0.0.1')
+              with db(node) as c:
+                  c.executescript('CREATE TABLE grants (fp TEXT PRIMARY KEY, peer TEXT NOT NULL, active INTEGER NOT NULL, expiry REAL NOT NULL); CREATE TABLE receipts (peer TEXT NOT NULL, intent TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(peer,intent));')
+              assert (node/'ca.key').stat().st_mode & 0o077 == 0
+          def issue_key(node,label):
+              cmd('openssl','req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes','-subj','/CN=fixture-'+node.name+'-'+label,
+                  '-keyout',str(node/(label+'.key')),'-out',str(node/(label+'.csr')))
+          def sign(receiver,csr,out,usage,san):
+              cmd('openssl','req','-in',str(csr),'-verify','-noout')
+              ext=receiver/'sign.ext'
+              ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage='+usage+'\nsubjectAltName='+san+'\n')
+              cmd('openssl','x509','-req','-in',str(csr),'-CA',str(receiver/'ca.pem'),'-CAkey',str(receiver/'ca.key'),
+                  '-set_serial','0x'+secrets.token_hex(16),'-days','1','-extfile',str(ext),'-out',str(out))
+              ext.unlink()
+          def enroll(peer,receiver,label,registered=True):
+              # The partner generates its own key. Transfer only CSR in, public
+              # certificate and receiving authority's public CA out.
+              issue_key(peer,label)
+              incoming=receiver/(peer.name+'-'+label+'.csr')
+              incoming.write_bytes((peer/(label+'.csr')).read_bytes())
+              issued=receiver/(peer.name+'-'+label+'.pem')
+              sign(receiver,incoming,issued,'clientAuth','URI:urn:fixture:'+peer.name+':'+receiver.name)
+              (peer/(label+'.pem')).write_bytes(issued.read_bytes())
+              trust=peer/('trust-'+receiver.name+'.pem')
+              trust.write_bytes((receiver/'ca.pem').read_bytes())
+              assert (peer/(label+'.key')).stat().st_mode & 0o077 == 0
+              assert not (receiver/(peer.name+'-'+label+'.key')).exists()
+              fp=fingerprint(issued)
+              if registered:
+                  with db(receiver) as c:
+                      c.execute('INSERT INTO grants VALUES (?,?,1,?)',(fp,peer.name,time.time()+300))
+              return (peer/(label+'.pem'),peer/(label+'.key'),trust,fp)
+          def revoke(node,cred):
+              with db(node) as c:
+                  assert c.execute('UPDATE grants SET active=0 WHERE fp=? AND active=1',(cred[3],)).rowcount==1
+          def expire(node,cred):
+              with db(node) as c: c.execute('UPDATE grants SET expiry=? WHERE fp=?',(time.time()-1,cred[3]))
+          def count(node):
+              with db(node) as c: return c.execute('SELECT count(*) FROM receipts').fetchone()[0]
+          class Handler(http.server.BaseHTTPRequestHandler):
+              protocol_version='HTTP/1.1'
+              def log_message(self,*a): pass
+              def reply(self,status,body=''):
+                  b=body.encode();self.send_response(status);self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
+              def do_POST(self):
+                  node=self.server.node
+                  try:
+                      n=int(self.headers.get('Content-Length','0'))
+                      if not 0<n<=1024:return self.reply(400)
+                      q=json.loads(self.rfile.read(n))
+                      if not isinstance(q,dict) or set(q)!= {'audience','resource','generation','intent','payload'} or any(not isinstance(v,str) or len(v)>96 for v in q.values()):return self.reply(400)
+                  except (ValueError,TypeError):return self.reply(400)
+                  fp=hashlib.sha256(self.connection.getpeercert(binary_form=True)).hexdigest()
+                  # Admission, revocation observation and simulated effect/receipt commit
+                  # are serialized in the same receiving node's SQLite transaction.
+                  with db(node) as c:
+                      c.execute('BEGIN IMMEDIATE')
+                      g=c.execute('SELECT peer,active,expiry FROM grants WHERE fp=?',(fp,)).fetchone()
+                      if not g or g[1]!=1 or g[2]<=time.time() or q['audience']!=node.name or q['resource']!='fixture-read' or q['generation']!='g1' or not q['intent']:
+                          c.rollback();return self.reply(403)
+                      canonical=json.dumps(q,sort_keys=True,separators=(',',':'))
+                      prev=c.execute('SELECT request,receipt FROM receipts WHERE peer=? AND intent=?',(g[0],q['intent'])).fetchone()
+                      if prev:
+                          c.rollback()
+                          return self.reply(200,prev[1]) if prev[0]==canonical else self.reply(409)
+                      rec=secrets.token_hex(16)
+                      c.execute('INSERT INTO receipts VALUES (?,?,?,?)',(g[0],q['intent'],canonical,rec));c.commit()
+                  self.reply(200,rec)
+          def server(node):
+              class TLS(http.server.ThreadingHTTPServer):
+                  daemon_threads=True
+                  def get_request(self):
+                      s,a=self.socket.accept()
+                      s.settimeout(3)
+                      try:return self.context.wrap_socket(s,server_side=True),a
+                      except BaseException:s.close();raise
+                  def handle_error(self,*a):pass
+              srv=TLS(('127.0.0.1',0),Handler);srv.node=node
+              ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              ctx.load_cert_chain(node/'server.pem',node/'server.key');ctx.load_verify_locations(node/'ca.pem');ctx.verify_mode=ssl.CERT_REQUIRED
+              srv.context=ctx
+              print(srv.server_address[1],flush=True);srv.serve_forever()
+          def start(node):
+              p=subprocess.Popen([sys.executable,'-B',__file__,'serve',str(node)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+              import select
+              try:
+                  assert select.select([p.stdout],[],[],5)[0], 'receiver startup timeout'
+                  port=int(p.stdout.readline())
+                  return p,port
+              except BaseException:stop(p);raise
+          def stop(p):
+              if p.poll() is None:
+                  p.terminate()
+                  try:p.wait(timeout=4)
+                  except subprocess.TimeoutExpired:p.kill();p.wait(timeout=3)
+              if p.stdout:p.stdout.close()
+          def connect(port,cred,trust=None,key=None):
+              ctx=ssl.create_default_context(cafile=str(trust or cred[2]))
+              ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              ctx.load_cert_chain(str(cred[0]),str(key or cred[1]))
+              return http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=4)
+          def request(c,node,key='one',resource='fixture-read',generation='g1',payload='same'):
+              c.request('POST','/command',json.dumps(dict(audience=node,resource=resource,generation=generation,intent=key,payload=payload)),{'Content-Type':'application/json'})
+              r=c.getresponse();return r.status,r.read().decode()
+          def fresh(port,cred,node,**kw):
+              c=connect(port,cred,kw.pop('trust',None))
+              try:
+                  return request(c,node,**kw)
+              except (OSError,ssl.SSLError,http.client.HTTPException):
+                  return 0,''
+              finally:c.close()
+          def trial(root,block):
+              a,b,c=(root/x for x in ('a','b','c'))
+              for n in (a,b,c):initialize(n)
+              ab=enroll(a,b,'to-b');ba=enroll(b,a,'to-a');bc=enroll(b,c,'to-c')
+              unregistered=enroll(a,b,'not-enrolled',False)
+              processes=[];connections=[];passed=0
+              def check(name,condition,**obs):
+                  nonlocal passed
+                  emit(kind='case',block=block,name=name,passed=bool(condition),**obs)
+                  assert condition,name
+                  passed+=1
+              try:
+                  pa,aport=start(a);processes.append(pa)
+                  pb,bport=start(b);processes.append(pb)
+                  pc,cport=start(c);processes.append(pc)
+                  # Randomize independent initial edges, while preserving the ordered
+                  # revoke/rotate/restart lifecycle within A->B.
+                  initial=[('a-to-b',b,bport,ab),('b-to-a',a,aport,ba),('b-to-c',c,cport,bc)]
+                  random.Random(20261204+block).shuffle(initial)
+                  receipts={}
+                  for name,node,port,cred in initial:
+                      st,rec=fresh(port,cred,node.name)
+                      check(name,st==200 and len(rec)==32 and count(node)==1,status=st,effects=count(node));receipts[name]=rec
+                  st,_=fresh(cport,ab,'c',trust=bc[2])
+                  check('no-transitive-edge',st==0 and count(c)==1,status=st)
+                  st,_=fresh(bport,unregistered,'b')
+                  check('signed-but-not-enrolled',st==403 and count(b)==1,status=st)
+                  try:
+                      connect(bport,ab,key=ba[1])
+                      wrong=False
+                  except ssl.SSLError:wrong=True
+                  check('public-cert-with-wrong-key-refused',wrong)
+                  for name,kwargs in [('wrong-audience',{'node':'c'}),('wrong-resource',{'resource':'fixture-write'}),('wrong-generation',{'generation':'g2'})]:
+                      st,_=fresh(bport,ab,kwargs.pop('node','b'),**kwargs)
+                      check(name,st==403 and count(b)==1,status=st)
+                  st,rec=fresh(bport,ab,'b')
+                  check('exact-replay',st==200 and rec==receipts['a-to-b'] and count(b)==1,status=st,effects=count(b))
+                  st,_=fresh(bport,ab,'b',payload='changed')
+                  check('changed-intent-conflict',st==409 and count(b)==1,status=st)
+                  live=connect(bport,ab);connections.append(live)
+                  st,rec=request(live,'b');sock=live.sock
+                  check('live-session-positive',st==200 and rec==receipts['a-to-b'] and sock is not None,status=st)
+                  revoke(b,ab);t=time.monotonic_ns()
+                  st,_=request(live,'b','new-after-revoke')
+                  check('revoked-same-live-tls',st==403 and live.sock is sock and count(b)==1,status=st,observed_ms=(time.monotonic_ns()-t)/1e6)
+                  st,_=fresh(bport,ab,'b')
+                  check('revoked-fresh-tls-even-replay',st==403 and count(b)==1,status=st)
+                  st,rec=fresh(aport,ba,'a')
+                  check('reverse-edge-unaffected',st==200 and rec==receipts['b-to-a'] and count(a)==1,status=st)
+                  st,rec=fresh(cport,bc,'c')
+                  check('other-edge-unaffected',st==200 and rec==receipts['b-to-c'] and count(c)==1,status=st)
+                  rotated=enroll(a,b,'rotated')
+                  st,rec=fresh(bport,rotated,'b')
+                  check('rotate-same-principal-same-receipt',st==200 and rec==receipts['a-to-b'] and count(b)==1,status=st)
+                  st,rec2=fresh(bport,rotated,'b',key='two')
+                  check('rotated-new-intent',st==200 and rec2!=rec and count(b)==2,status=st,effects=count(b))
+                  live.close();stop(pb)
+                  pb2,bport=start(b);processes.append(pb2)
+                  st,_=fresh(bport,ab,'b')
+                  check('revocation-survives-receiver-restart',st==403 and count(b)==2,status=st)
+                  st,rec=fresh(bport,rotated,'b',key='two')
+                  check('receipt-survives-receiver-restart',st==200 and rec==rec2 and count(b)==2,status=st,effects=count(b))
+                  expire(b,rotated)
+                  st,_=fresh(bport,rotated,'b',key='three')
+                  check('expired-grant-denied',st==403 and count(b)==2,status=st)
+                  st,rec=fresh(aport,ba,'a')
+                  check('reverse-still-available',st==200 and rec==receipts['b-to-a'],status=st)
+                  emit(kind='cell',block=block,controls=passed,expected=22,pass_=passed==22)
+                  assert passed==22
+              finally:
+                  for x in connections:x.close()
+                  for p in reversed(processes):stop(p)
+                  assert all(p.poll() is not None for p in processes)
+                  emit(kind='cell_cleanup',block=block,pass_=True)
+          def main():
+              import platform
+              emit(kind='environment',arch=platform.machine(),python=platform.python_version(),openssl=ssl.OPENSSL_VERSION,sqlite=sqlite3.sqlite_version,seed=20261204,blocks=3)
+              with tempfile.TemporaryDirectory(prefix='receiver-graph-') as name:
+                  for block in range(1,4):
+                      root=pathlib.Path(name)/str(block);root.mkdir(mode=0o700);trial(root,block)
+              assert not pathlib.Path(name).exists()
+              emit(kind='closeout',controls=66,blocks=3,cleanup=True,synthetic_only=True)
+          if __name__=='__main__':
+              os.umask(0o077)
+              if len(sys.argv)>1 and sys.argv[1]=='serve':server(pathlib.Path(sys.argv[2]))
+              else:main()
+          PY
+          python -B probe.py
+  ssh-krl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Stock OpenSSH certificate and KRL primitives
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./ssh-krl.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          ssh -V
+          cat > probe.py <<'PY'
+          import json, os, pathlib, subprocess, tempfile
+          def run(*a,expected=0):
+              p=subprocess.run(a,capture_output=True,timeout=10)
+              if p.returncode!=expected:raise RuntimeError(f'{a[0]} {a[1]} returned {p.returncode}; expected {expected}')
+              return p.stdout
+          def emit(**x):print(json.dumps(x,sort_keys=True),flush=True)
+          with tempfile.TemporaryDirectory(prefix='ssh-ca-') as d:
+              p=pathlib.Path(d);a=p/'partner';b=p/'receiver';a.mkdir();b.mkdir()
+              for block in range(1,4):
+                  ca=b/f'ca-{block}';one=a/f'key-{block}-one';two=a/f'key-{block}-two'
+                  for key in (ca,one,two):run('ssh-keygen','-q','-t','ed25519','-N','','-f',str(key))
+                  for serial,key in ((1,one),(2,two)):
+                      pub=b/(key.name+'.pub');pub.write_bytes(pathlib.Path(str(key)+'.pub').read_bytes())
+                      run('ssh-keygen','-q','-s',str(ca),'-I',f'fixture-{serial}','-n','fixture-read','-V','-1m:+5m','-z',str(serial),str(pub))
+                      cert=b/(key.name+'-cert.pub')
+                      assert b'fixture-read' in run('ssh-keygen','-L','-f',str(cert))
+                      (a/cert.name).write_bytes(cert.read_bytes())
+                      assert not (b/key.name).exists()
+                  krl=b/f'revoked-{block}.krl';spec=b/f'spec-{block}.txt';spec.write_text('serial: 1\n')
+                  run('ssh-keygen','-k','-f',str(krl),'-s',str(ca)+'.pub',str(spec))
+                  run('ssh-keygen','-Q','-f',str(krl),str(a/(one.name+'-cert.pub')),expected=1)
+                  emit(kind='ssh_case',block=block,name='old-serial-revoked',pass_=True)
+                  run('ssh-keygen','-Q','-f',str(krl),str(a/(two.name+'-cert.pub')))
+                  emit(kind='ssh_case',block=block,name='replacement-not-revoked',pass_=True)
+          assert not pathlib.Path(d).exists()
+          emit(kind='ssh_closeout',controls=6,cleanup=True)
+          PY
+          python -B probe.py
