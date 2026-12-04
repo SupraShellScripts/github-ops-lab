@@ -1,0 +1,130 @@
+name: Maintained transparency witness persistence
+on:
+  push:
+    branches: [experiment/native-transparency-witness-20261204]
+    paths: [.github/workflows/native-transparency-witness.yml]
+permissions: {}
+jobs:
+  witness:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 14
+    steps:
+      - name: Run pinned upstream witness tests and disk recovery experiment
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d ./witness-native.XXXXXX)
+          trap 'cd "${{ runner.temp }}"; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          git init -q donor
+          git -C donor fetch --depth=1 https://github.com/transparency-dev/witness.git 4cdf746c17b260dd9c8446b1b57fa274f8d01fed
+          git -C donor checkout -q --detach FETCH_HEAD
+          test "$(git -C donor rev-parse HEAD)" = 4cdf746c17b260dd9c8446b1b57fa274f8d01fed
+          git -C donor rev-parse HEAD
+          cd donor
+          test "$(git hash-object go.mod)" = 5b6f1f95977b93451937d1dc309910b0bb8c7651
+          test "$(git hash-object witness/witness_test.go)" = 7c6adf881d8040b79d1078165b1eb9bf63975740
+          sha256sum go.sum
+          go version
+          mkdir rdtewitness
+          cat > rdtewitness/witness_test.go <<'GO'
+          package rdtewitness
+          import (
+            "bytes";"context";"crypto/rand";"crypto/sha256";"encoding/json";"errors";"fmt";"os";"path/filepath";"testing"
+            "github.com/transparency-dev/formats/log"
+            f_note "github.com/transparency-dev/formats/note"
+            "github.com/transparency-dev/witness/persistence/sqlite"
+            "github.com/transparency-dev/witness/witness"
+            "golang.org/x/mod/sumdb/note"
+          )
+          const origin="synthetic-witness.example/test"
+          func must(t *testing.T,e error){t.Helper();if e!=nil{t.Fatal(e)}}
+          func ck(t *testing.T,b int,name string,ok bool){t.Helper();x,_:=json.Marshal(map[string]any{"kind":"case","block":b,"name":name,"passed":ok});fmt.Println(string(x));if !ok{t.Fatal(name)}}
+          func leaf(s string)[]byte{h:=sha256.Sum256(append([]byte{0},[]byte(s)...));return h[:]}
+          func join(a,b []byte)[]byte{x:=append([]byte{1},a...);x=append(x,b...);h:=sha256.Sum256(x);return h[:]}
+          func signed(t *testing.T,s note.Signer,n uint64,h []byte)[]byte{t.Helper();p:=log.Checkpoint{Origin:origin,Size:n,Hash:h};out,e:=note.Sign(&note.Note{Text:string(p.Marshal())},s);must(t,e);return out}
+          func open(t *testing.T,path string,s note.Signer,v note.Verifier)(*witness.Witness,func()error){
+            t.Helper()
+            ctx:=context.Background();p,close,e:=sqlite.New(ctx,sqlite.Opts{Path:path,MaxOpenConns:1});must(t,e)
+            w,e:=witness.New(ctx,witness.Opts{Persistence:p,Signers:[]note.Signer{s},VerifierForLog:func(_ context.Context,id string)(note.Verifier,bool,error){return v,id==origin,nil}});must(t,e);return w,close
+          }
+          func latest(t *testing.T,w *witness.Witness,lv,wv note.Verifier,n uint64,h []byte)bool{
+            t.Helper();raw,e:=w.GetCheckpoint(context.Background(),origin);must(t,e)
+            msg,e:=note.Open(raw,note.VerifierList(lv,wv));must(t,e)
+            cp:=log.Checkpoint{};_,e=cp.Unmarshal([]byte(msg.Text));must(t,e)
+            return len(msg.Sigs)==2&&cp.Size==n&&bytes.Equal(cp.Hash,h)
+          }
+          func TestOwnedDiskRestartAndRollback(t *testing.T){
+            ctx:=context.Background()
+            for b:=1;b<=3;b++{t.Run(fmt.Sprint(b),func(t *testing.T){
+              dir:=t.TempDir();live:=filepath.Join(dir,"live.db");old:=filepath.Join(dir,"old.db")
+              lsk,lpk,e:=note.GenerateKey(rand.Reader,"fixture-log");must(t,e)
+              wsk,wpk,e:=note.GenerateKey(rand.Reader,"fixture-witness");must(t,e)
+              otherSK,_,e:=note.GenerateKey(rand.Reader,"other-log");must(t,e)
+              ls,e:=note.NewSigner(lsk);must(t,e);lv,e:=note.NewVerifier(lpk);must(t,e)
+              ws,e:=f_note.NewSignerForCosignatureV1(wsk);must(t,e);wv,e:=f_note.NewVerifierForCosignatureV1(wpk);must(t,e)
+              other,e:=note.NewSigner(otherSK);must(t,e)
+              a,revoked,fork:=leaf("grant-created"),leaf("grant-revoked"),leaf("alternate-extension")
+              currentRoot,forkRoot:=join(a,revoked),join(a,fork)
+              cp1,cp2,cpFork:=signed(t,ls,1,a),signed(t,ls,2,currentRoot),signed(t,ls,2,forkRoot)
+              w,close:=open(t,live,ws,lv)
+              _,_,e=w.Update(ctx,0,cp1,nil);must(t,e)
+              ck(t,b,"initial-cosigned",latest(t,w,lv,wv,1,a))
+              must(t,close())
+              for _,suffix:=range []string{"-wal","-shm"}{_,e=os.Stat(live+suffix);if !errors.Is(e,os.ErrNotExist){t.Fatalf("sidecar after close: %v",e)}}
+              raw,e:=os.ReadFile(live);must(t,e);must(t,os.WriteFile(old,raw,0600))
+              w,close=open(t,live,ws,lv)
+              ck(t,b,"restart-retains-head",latest(t,w,lv,wv,1,a))
+              _,_,e=w.Update(ctx,1,cp2,[][]byte{revoked});must(t,e)
+              ck(t,b,"real-consistency-proof-extends",latest(t,w,lv,wv,2,currentRoot))
+              must(t,close())
+              w,close=open(t,live,ws,lv)
+              ck(t,b,"restart-retains-new-head",latest(t,w,lv,wv,2,currentRoot))
+              _,_,e=w.Update(ctx,1,cp1,nil)
+              ck(t,b,"old-checkpoint-rejected",errors.Is(e,witness.ErrCheckpointStale))
+              _,_,e=w.Update(ctx,2,cpFork,nil)
+              ck(t,b,"same-size-split-view-rejected",errors.Is(e,witness.ErrRootMismatch))
+              _,_,e=w.Update(ctx,2,signed(t,other,2,currentRoot),nil)
+              ck(t,b,"untrusted-log-signature-denied",errors.Is(e,witness.ErrNoValidSignature))
+              _,_,e=w.Update(ctx,2,cp2,nil);must(t,e)
+              ck(t,b,"idempotent-same-checkpoint",latest(t,w,lv,wv,2,currentRoot))
+              must(t,close())
+              restored,restoreClose:=open(t,old,ws,lv)
+              ck(t,b,"restored-old-head-still-cosigned-unsafe-control",latest(t,restored,lv,wv,1,a))
+              _,_,e=restored.Update(ctx,1,cp2,[][]byte{fork})
+              ck(t,b,"incorrect-consistency-proof-denied",errors.Is(e,witness.ErrInvalidProof))
+              _,_,e=restored.Update(ctx,1,cpFork,[][]byte{fork});must(t,e)
+              ck(t,b,"rolled-back-witness-cosigns-fork-unsafe-control",latest(t,restored,lv,wv,2,forkRoot))
+              must(t,restoreClose())
+            })}
+          }
+          GO
+          gofmt -w rdtewitness/witness_test.go
+          go test -mod=readonly -json -count=1 -timeout=5m ./witness ./persistence/sqlite ./rdtewitness > ../test.jsonl
+          python3 - ../test.jsonl <<'PY'
+          import json,sys,platform
+          rows=[json.loads(line) for line in open(sys.argv[1]) if line.startswith("{")]
+          pkgs=["github.com/transparency-dev/witness/witness","github.com/transparency-dev/witness/persistence/sqlite","github.com/transparency-dev/witness/rdtewitness"]
+          for pkg in pkgs:
+              p=[r for r in rows if r.get("Package")==pkg]
+              assert any(r["Action"]=="pass" and "Test" not in r for r in p),pkg
+              cases=sorted(set(r["Test"] for r in p if r["Action"]=="pass" and "Test" in r))
+              print(json.dumps({"kind":"suite","package":pkg,"passed":len(cases),"test_names":cases,"arch":platform.machine()}))
+          custom=[]
+          for r in rows:
+              out=r.get("Output","").strip()
+              if out.startswith('{"block"'):
+                  row=json.loads(out)
+                  assert row["kind"]=="case" and row["passed"] is True
+                  custom.append(row)
+                  print(json.dumps(row,sort_keys=True))
+          assert len(custom)==33 and len({(r["block"],r["name"]) for r in custom})==33
+          print(json.dumps({"kind":"summary","checks":33,"passed":True}))
+          PY
+          git diff --exit-code
