@@ -1,0 +1,136 @@
+name: Witnessed signed history donor
+on:
+  push:
+    branches: [experiment/witnessed-signed-history-20261204]
+    paths: [.github/workflows/witnessed-signed-history.yml]
+permissions: {}
+jobs:
+  history:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - name: Exercise Git signed append-only history and retained checkpoint
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          umask 077
+          export GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_CONFIG_SYSTEM=/dev/null
+          d=$(mktemp -d ./signed-history.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          git --version
+          python3 - <<'PY'
+          import hashlib,itertools,json,os,pathlib,platform,random,re,secrets,subprocess,time
+          root=pathlib.Path.cwd()
+          def emit(**kw):print(json.dumps(kw,sort_keys=True),flush=True)
+          def call(*args,check=True):
+              r=subprocess.run(list(map(str,args)),capture_output=True,text=True,timeout=12)
+              if check and r.returncode:raise RuntimeError(str(args[:4])+" rc="+str(r.returncode)+" "+r.stderr[-800:])
+              return r
+          def git(repo,*args,**kw):return call("git","-C",repo,*args,**kw)
+          def keypair(p):
+              call("ssh-keygen","-q","-t","ed25519","-N","","-f",p)
+              assert p.stat().st_mode & 0o077==0
+          issuer=root/"issuer"
+          other=root/"other"
+          keypair(issuer);keypair(other)
+          signers=root/"allowed"
+          signers.write_text("fixture@example.test "+issuer.with_suffix(".pub").read_text().strip()+"\n")
+          domain="synthetic-log-v1"
+          origin=root/"origin";origin.mkdir()
+          git(origin,"init","--object-format=sha256","--initial-branch=main")
+          for k,v in [("user.name","Synthetic Fixture"),("user.email","fixture@example.test"),("gpg.format","ssh"),("user.signingkey",str(issuer)),("gpg.ssh.allowedSignersFile",str(signers)),("gpg.minTrustLevel","fully"),("commit.gpgsign","true")]:
+              git(origin,"config",k,v)
+          def commit(parent,branch,scope=domain,key=issuer):
+              if parent is not None:git(origin,"checkout","--detach",parent)
+              # Only high-entropy synthetic commitments are stored. No credential values.
+              rec={"schema":"fixture-commitment/v1","log_id":scope,"commitment":hashlib.sha256(secrets.token_bytes(32)).hexdigest()}
+              (origin/"record.json").write_text(json.dumps(rec,sort_keys=True)+"\n")
+              git(origin,"add","record.json")
+              git(origin,"-c","user.signingkey="+str(key),"commit","-S","-m","synthetic commitment")
+              head=git(origin,"rev-parse","HEAD").stdout.strip()
+              assert len(head)==64
+              git(origin,"branch","-f",branch,head)
+              return head
+          issued=commit(None,"old")
+          revoked=commit(issued,"current")
+          extension=commit(revoked,"extension")
+          fork=commit(issued,"fork")
+          wrong_signer=commit(revoked,"wrong-signer",key=other)
+          wrong_domain=commit(revoked,"wrong-domain",scope="different-log")
+          heads={"old":issued,"current":revoked,"extension":extension,"fork":fork,"wrong-signer":wrong_signer,"wrong-domain":wrong_domain}
+          assert git(origin,"rev-parse","--show-object-format").stdout.strip()=="sha256"
+          assert git(origin,"merge-base","--is-ancestor",revoked,fork,check=False).returncode==1
+          def valid_chain(repo,head):
+              lines=git(repo,"rev-list","--reverse","--parents",head).stdout.splitlines()
+              prior=None
+              for line in lines:
+                  fields=line.split()
+                  cid=fields[0]
+                  if fields[1:]!=([] if prior is None else [prior]):return "nonlinear"
+                  if git(repo,"verify-commit",cid,check=False).returncode:return "signer"
+                  rec=json.loads(git(repo,"show",cid+":record.json").stdout)
+                  if set(rec)!={"schema","log_id","commitment"} or rec["schema"]!="fixture-commitment/v1" or rec["log_id"]!=domain or not re.fullmatch("[0-9a-f]{64}",rec["commitment"]):return "scope"
+                  prior=cid
+              return "valid"
+          count=0
+          def cell(block,witness,candidate):
+              global count
+              wd=root/("witness-"+str(count));wd.mkdir()
+              git(wd,"init","--bare","--object-format=sha256")
+              for k,v in [("gpg.format","ssh"),("gpg.ssh.allowedSignersFile",str(signers)),("gpg.minTrustLevel","fully")]:git(wd,"config",k,v)
+              if witness!="unavailable":
+                  git(wd,"fetch","--no-tags",origin,"refs/heads/"+witness+":refs/heads/accepted")
+                  anchor=git(wd,"rev-parse","refs/heads/accepted").stdout.strip()
+                  assert anchor==heads[witness]
+                  assert valid_chain(wd,anchor)=="valid"
+              else:anchor=None
+              git(wd,"fetch","--no-tags",origin,"refs/heads/"+candidate+":refs/heads/candidate")
+              head=git(wd,"rev-parse","refs/heads/candidate").stdout.strip()
+              assert head==heads[candidate]
+              t=time.monotonic_ns()
+              signature=valid_chain(wd,head)
+              if signature!="valid":reason=signature
+              elif anchor is None:reason="unavailable"
+              elif git(wd,"merge-base","--is-ancestor",anchor,head,check=False).returncode!=0:reason="rollback-or-fork"
+              else:reason="accepted"
+              elapsed=(time.monotonic_ns()-t)/1e6
+              expect=("signer" if candidate=="wrong-signer" else "scope" if candidate=="wrong-domain" else "unavailable" if witness=="unavailable" else "rollback-or-fork" if witness=="current" and candidate in ("old","fork") else "accepted")
+              assert reason==expect,(witness,candidate,reason,expect)
+              advanced=False
+              if reason=="accepted":
+                  git(wd,"update-ref","refs/heads/accepted",head,anchor)
+                  assert git(wd,"rev-parse","refs/heads/accepted").stdout.strip()==head
+                  advanced=head!=anchor
+                  if advanced:
+                      # Stale compare-and-swap must not undo the already advanced head.
+                      assert git(wd,"update-ref","refs/heads/accepted",anchor,anchor,check=False).returncode!=0
+                      assert git(wd,"rev-parse","refs/heads/accepted").stdout.strip()==head
+              elif anchor is not None:assert git(wd,"rev-parse","refs/heads/accepted").stdout.strip()==anchor
+              else:assert git(wd,"show-ref","--verify","refs/heads/accepted",check=False).returncode!=0
+              unsafe=reason=="accepted" and candidate in ("old","fork")
+              assert unsafe==(witness=="old" and candidate in ("old","fork"))
+              emit(kind="case",block=block,witness=witness,candidate=candidate,signature=signature,reason=reason,
+                   admitted=reason=="accepted",old_or_fork_admitted=unsafe,advanced=advanced,
+                   verification_ms=round(elapsed,3),passed=True)
+              count+=1
+          emit(kind="environment",arch=platform.machine(),git=call("git","--version").stdout.strip(),object_format="sha256",signature="ssh-ed25519")
+          rng=random.Random("history:"+platform.machine())
+          for block in range(1,4):
+              cells=list(itertools.product(("current","old","unavailable"),heads.keys()));rng.shuffle(cells)
+              for witness,candidate in cells:cell(block,witness,candidate)
+          assert count==54
+          # Ref-level state is not itself rollback resistant: the stale witness
+          # controls above are intentionally accepted. No production protocol.
+          emit(kind="summary",checks=count,passed=True)
+          PY
