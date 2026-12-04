@@ -1,0 +1,264 @@
+name: Native issuer revocation freshness DOE
+on:
+  push:
+    branches: [experiment/federation-native-revocation-20261204]
+    paths: [.github/workflows/federation-native-revocation.yml]
+permissions: {}
+jobs:
+  openbao-pki:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Pinned nondev OpenBao and actual TLS relying party
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./pki-doe.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 120 --output bao.tar.gz https://github.com/openbao/openbao/releases/download/v2.7.3/openbao_2.7.3_linux_amd64.tar.gz
+          echo "131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd  bao.tar.gz" | sha256sum -c -
+          cat > probe.py <<'PY'
+          import hashlib,http.client,http.server,json,os,pathlib,random,shutil,socket,ssl,subprocess,sys,tarfile,tempfile,threading,time
+          def emit(**v):print(json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a):
+              p=subprocess.run(a,capture_output=True,timeout=20)
+              if p.returncode:raise RuntimeError(f'{a[0]} {a[1]} exit={p.returncode}')
+              return p.stdout
+          def digest(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def req(root,name):
+              key=root/(name+'.key');csr=root/(name+'.csr')
+              cmd('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=peer.fixture','-keyout',str(key),'-out',str(csr))
+              assert key.stat().st_mode & 0o077==0
+              return key,csr
+          def exercise(root,archive):
+              assert digest(archive)=='131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd'
+              bao=root/'bao'
+              with tarfile.open(archive,'r:gz') as t:
+                  m=[m for m in t.getmembers() if m.isfile() and pathlib.Path(m.name).name=='bao']
+                  assert len(m)==1 and m[0].size<300*1024*1024
+                  with t.extractfile(m[0]) as src,bao.open('xb') as out:shutil.copyfileobj(src,out)
+              bao.chmod(0o700)
+              assert digest(bao)=='3bc86bbae4adaa1c79bb84670a09d4add3a4a4533d8f7eae95e23127a64a6ff8'
+              emit(kind='environment',provider=cmd(str(bao),'version').decode().strip(),openssl=ssl.OPENSSL_VERSION,python=sys.version.split()[0],blocks=3,seed=20261204)
+              server_cert,server_key=root/'server.pem',root/'server.key'
+              cmd('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1','-keyout',str(server_key),'-out',str(server_cert))
+              with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+              store=root/'store';store.mkdir(mode=0o700)
+              config=root/'server.hcl'
+              config.write_text(f'''ui = false
+          disable_mlock = true
+          api_addr = "https://127.0.0.1:{port}"
+          storage "pebbledb" {{ path = "{store}" }}
+          listener "tcp" {{
+           address = "127.0.0.1:{port}"
+           tls_cert_file = "{server_cert}"
+           tls_key_file = "{server_key}"
+          }}
+          ''')
+              ctx=ssl.create_default_context(cafile=str(server_cert))
+              def api(method,path,body=None,token=None,raw=False):
+                  h={}
+                  if body is not None:h['Content-Type']='application/json'
+                  if token is not None:h['X-Vault-Token']=token
+                  c=http.client.HTTPSConnection('127.0.0.1',port,context=ctx,timeout=8)
+                  try:
+                      c.request(method,'/v1/'+path,None if body is None else json.dumps(body),h)
+                      r=c.getresponse();data=r.read(1048577)
+                      assert len(data)<=1048576
+                      return r.status,data if raw else (json.loads(data) if data else {})
+                  finally:c.close()
+              def expect(method,path,codes,body=None,token=None,raw=False):
+                  s,b=api(method,path,body,token,raw)
+                  if s not in codes:raise RuntimeError(f'{path} status={s}')
+                  return b
+              proc=subprocess.Popen([str(bao),'server','-config='+str(config)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              try:
+                  for _ in range(80):
+                      if proc.poll() is not None:raise RuntimeError('provider exited')
+                      try:
+                          status,health=api('GET','sys/health')
+                          if status==501 and health.get('initialized') is False:break
+                      except OSError:pass
+                      time.sleep(.25)
+                  else:raise RuntimeError('provider start timeout')
+                  init=expect('POST','sys/init',(200,),{'secret_shares':1,'secret_threshold':1})
+                  token=init['root_token'];unseal=init['keys_base64'][0];del init
+                  assert expect('POST','sys/unseal',(200,),{'key':unseal})['sealed'] is False
+                  expect('POST','sys/mounts/pki',(200,204),{'type':'pki'},token)
+                  ca=expect('POST','pki/root/generate/internal',(200,),{'common_name':'fixture-receiver-ca','ttl':'1h'},token)['data']['certificate']
+                  ca_file=root/'ca.pem';ca_file.write_text(ca)
+                  expect('POST','pki/roles/peer',(200,204),{'allowed_domains':['peer.fixture'],'allow_bare_domains':True,'allow_subdomains':False,'allow_any_name':False,'allow_localhost':False,'server_flag':False,'client_flag':True,'max_ttl':'10m','no_store':False,'generate_lease':False},token)
+                  expect('POST','pki/config/crl',(200,204),{'expiry':'1h','auto_rebuild':False},token)
+                  expect('PUT','sys/policies/acl/fixture-signer',(200,204),{'policy':'path "pki/sign/peer" { capabilities = ["update"] }'},token)
+                  signer=expect('POST','auth/token/create',(200,),{'policies':['fixture-signer'],'ttl':'10m','explicit_max_ttl':'10m','no_default_policy':True},token)['auth']['client_token']
+                  def crl():
+                      v=expect('GET','pki/crl/pem',(200,),raw=True)
+                      assert b'BEGIN X509 CRL' in v
+                      return v
+                  def issue(label):
+                      k,csr=req(root,label)
+                      t=time.monotonic_ns()
+                      v=expect('POST','pki/sign/peer',(200,),{'csr':csr.read_text(),'common_name':'peer.fixture','ttl':'5m'},signer)['data']
+                      assert 'private_key' not in v and v['certificate'] and v['serial_number']
+                      leaf=root/(label+'.pem');leaf.write_text(v['certificate'])
+                      pub1=cmd('openssl','req','-in',str(csr),'-pubkey','-noout')
+                      pub2=cmd('openssl','x509','-in',str(leaf),'-pubkey','-noout')
+                      assert pub1==pub2
+                      emit(kind='issue',label=label,ms=(time.monotonic_ns()-t)/1e6,peer_key_retained=True)
+                      return k,leaf,v['serial_number']
+                  # A scoped signer cannot revoke arbitrary certificates.
+                  status,_=api('POST','pki/revoke',{'serial_number':'01:02'},signer)
+                  assert status==403
+                  emit(kind='control',name='signer-cannot-revoke',status=status,pass_=True)
+                  rng=random.Random(20261204)
+                  for block in range(1,4):
+                      one=issue(f'{block}-one');two=issue(f'{block}-two')
+                      old=crl();t=time.monotonic_ns()
+                      expect('POST','pki/revoke',(200,),{'serial_number':one[2]},token)
+                      fresh=crl()
+                      assert old!=fresh
+                      emit(kind='revocation',block=block,ms=(time.monotonic_ns()-t)/1e6,crl_changed=True)
+                      factors=[(False,False),(False,True),(True,False),(True,True)]
+                      rng.shuffle(factors)
+                      for revoked,current in factors:
+                          k,leaf,_=one if revoked else two
+                          bundle=root/'verify.pem';bundle.write_bytes(ca.encode()+b'\n'+(fresh if current else old))
+                          sc=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);sc.minimum_version=ssl.TLSVersion.TLSv1_2
+                          sc.load_cert_chain(server_cert,server_key);sc.load_verify_locations(cafile=str(bundle))
+                          sc.verify_mode=ssl.CERT_REQUIRED;sc.verify_flags|=ssl.VERIFY_CRL_CHECK_LEAF
+                          hits=[]
+                          class H(http.server.BaseHTTPRequestHandler):
+                              def log_message(self,*a):pass
+                              def do_GET(self):
+                                  hits.append(1);self.send_response(204);self.end_headers()
+                          srv=http.server.HTTPServer(('127.0.0.1',0),H);srv.socket=sc.wrap_socket(srv.socket,server_side=True)
+                          th=threading.Thread(target=srv.serve_forever,daemon=True);th.start()
+                          cc=ssl.create_default_context(cafile=str(server_cert));cc.load_cert_chain(leaf,k)
+                          c=http.client.HTTPSConnection('127.0.0.1',srv.server_port,context=cc,timeout=3)
+                          t=time.monotonic_ns()
+                          try:
+                              c.request('GET','/fixture');r=c.getresponse();r.read();status=r.status
+                          except (ssl.SSLError,OSError,http.client.HTTPException):status=0
+                          finally:
+                              c.close();srv.shutdown();srv.server_close();th.join(timeout=3)
+                          want=0 if revoked and current else 204
+                          ok=status==want and len(hits)==int(want==204) and not th.is_alive()
+                          emit(kind='case',block=block,revoked=revoked,current=current,status=status,expected=want,hits=len(hits),pass_=ok,ms=(time.monotonic_ns()-t)/1e6)
+                          assert ok
+                  emit(kind='closeout',cells=12,controls=1,pass_=True)
+              finally:
+                  if proc.poll() is None:
+                      proc.terminate()
+                      try:proc.wait(timeout=15)
+                      except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=5)
+                  assert proc.poll() is not None
+                  with socket.socket() as s:s.settimeout(1);assert s.connect_ex(('127.0.0.1',port))!=0
+                  emit(kind='provider_cleanup',pass_=True)
+          os.umask(0o077)
+          with tempfile.TemporaryDirectory(prefix='pki-doe-') as name:exercise(pathlib.Path(name),pathlib.Path(sys.argv[1]))
+          assert not pathlib.Path(name).exists()
+          emit(kind='scratch_cleanup',pass_=True)
+          PY
+          python -B probe.py bao.tar.gz
+  restricted-ssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Actual restricted stock sshd certificate admission
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          d=$(mktemp -d ./ssh-doe.XXXXXX)
+          trap 'cd ..; rm -rf -- "$d"; test ! -e "$d" && echo SCRATCH_CLEANUP=PASS' EXIT
+          cd "$d"
+          ssh -V
+          test -x /usr/sbin/sshd
+          test "$(id -u)" != 0
+          cat > probe.py <<'PY'
+          import getpass,json,os,pathlib,random,socket,subprocess,tempfile,time
+          def emit(**v):print(json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a,check=True):
+              p=subprocess.run(a,capture_output=True,timeout=20)
+              if check and p.returncode:raise RuntimeError(f'{a[0]} {a[1]} exit={p.returncode}: '+p.stderr[-500:].decode(errors='replace'))
+              return p
+          def key(p):cmd('ssh-keygen','-q','-t','ed25519','-N','','-f',str(p))
+          def trial(root,block):
+              ca=root/'ca';host=root/'host';old=root/'old';replacement=root/'replacement'
+              for k in (ca,host,old,replacement):key(k)
+              for serial,k in ((1,old),(2,replacement)):
+                  cmd('ssh-keygen','-q','-s',str(ca),'-I',f'fixture-{serial}','-n','fixture-read','-V','-1m:+5m','-z',str(serial),str(k)+'.pub')
+              unrelated=root/'old.spec';unrelated.write_text('serial: 99\n')
+              revoked=root/'fresh.spec';revoked.write_text('serial: 1\n')
+              for s,k in ((unrelated,root/'old.krl'),(revoked,root/'fresh.krl')):
+                  cmd('ssh-keygen','-k','-f',str(k),'-s',str(ca)+'.pub',str(s))
+              active=root/'active.krl';active.write_bytes((root/'old.krl').read_bytes())
+              principals=root/'principals';principals.write_text('fixture-read\n')
+              user=getpass.getuser()
+              assert user not in ('root','')
+              with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+              known=root/'known';known.write_text(f'[127.0.0.1]:{port} '+pathlib.Path(str(host)+'.pub').read_text())
+              pid=root/'sshd.pid';cfg=root/'sshd.conf'
+              cfg.write_text(f'''Port {port}
+          ListenAddress 127.0.0.1
+          HostKey {host}
+          PidFile {pid}
+          UsePAM yes
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+          AuthenticationMethods publickey
+          AuthorizedKeysFile none
+          TrustedUserCAKeys {ca}.pub
+          AuthorizedPrincipalsFile {principals}
+          RevokedKeys {active}
+          AllowUsers {user}
+          PermitTTY no
+          DisableForwarding yes
+          PermitUserRC no
+          PermitUserEnvironment no
+          ForceCommand /bin/echo fixture-approved
+          LogLevel ERROR
+          ''')
+              cmd('sudo','-n','/usr/sbin/sshd','-t','-f',str(cfg))
+              p=subprocess.Popen(['sudo','-n','/usr/sbin/sshd','-D','-e','-f',str(cfg)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              try:
+                  for _ in range(50):
+                      if p.poll() is not None:raise RuntimeError('sshd exited')
+                      if pid.exists():break
+                      time.sleep(.1)
+                  else:raise RuntimeError('sshd start timeout')
+                  factors=[(False,False),(False,True),(True,False),(True,True)]
+                  random.Random(20261204+block).shuffle(factors)
+                  for is_old,current in factors:
+                      # Atomically replace just our isolated fixture KRL, not system config.
+                      tmp=root/'next.krl';tmp.write_bytes((root/('fresh.krl' if current else 'old.krl')).read_bytes());os.replace(tmp,active)
+                      k=old if is_old else replacement
+                      t=time.monotonic_ns()
+                      r=cmd('ssh','-F','/dev/null','-p',str(port),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(known),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=3','-o','CertificateFile='+str(k)+'-cert.pub','-i',str(k),user+'@127.0.0.1','fixture-request',check=False)
+                      want=255 if is_old and current else 0
+                      ok=r.returncode==want and (want!=0 or r.stdout.strip()==b'fixture-approved')
+                      emit(kind='case',block=block,revoked=is_old,current=current,status=r.returncode,expected=want,pass_=ok,ms=(time.monotonic_ns()-t)/1e6)
+                      if not ok:emit(kind='diagnostic',block=block,error=r.stderr[-300:].decode(errors='replace'))
+                      assert ok
+              finally:
+                  if pid.exists():
+                      n=pid.read_text().strip();assert n.isdigit() and int(n)>1
+                      cmd('sudo','-n','kill','-TERM',n,check=False)
+                  if p.poll() is None:
+                      try:p.wait(timeout=8)
+                      except subprocess.TimeoutExpired:p.terminate();p.wait(timeout=5)
+                  with socket.socket() as s:s.settimeout(1);assert s.connect_ex(('127.0.0.1',port))!=0
+                  emit(kind='sshd_cleanup',block=block,pass_=True)
+          os.umask(0o077)
+          with tempfile.TemporaryDirectory(prefix='restricted-ssh-') as d:
+              for b in range(1,4):
+                  root=pathlib.Path(d)/str(b);root.mkdir(mode=0o700);trial(root,b)
+          assert not pathlib.Path(d).exists()
+          emit(kind='closeout',cells=12,pass_=True,scratch_cleanup=True)
+          PY
+          python -B probe.py
