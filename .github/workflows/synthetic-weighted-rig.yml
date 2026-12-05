@@ -1,0 +1,84 @@
+name: Synthetic weighted rig native qualification
+on:
+  push:
+    branches: [experiment/synthetic-weighted-rig-20261205]
+    paths: ['.github/workflows/synthetic-weighted-rig.yml']
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-weighted-rig-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  godot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Generate original weighted skin and execute native matrix oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/skin"
+          python3 experiments/weighted-rig/generate.py "$out"
+          mkdir -p "$RUNNER_TEMP/godot-bin"
+          curl --fail --location --retry 2 --max-time 180 --output "$RUNNER_TEMP/godot.zip" https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip
+          echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip' | (cd "$RUNNER_TEMP"; sha256sum -c -)
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot-bin"
+          bin="$RUNNER_TEMP/godot-bin/Godot_v4.5.1-stable_linux.x86_64"
+          chmod +x "$bin"
+          "$bin" --headless --path experiments/weighted-rig --script res://godot_probe.gd -- "$out" 2>&1 | tee "$out/playback.txt"
+          test -s "$out/godot_skin_receipt.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: weighted-godot
+          path: ${{ runner.temp }}/skin/*
+          if-no-files-found: warn
+          retention-days: 7
+  blender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Generate original weighted skin and prepare Blender
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/skin"
+          python3 experiments/weighted-rig/generate.py "$out"
+          sudo apt-get update -qq
+          candidate=$(apt-cache policy blender | awk '/Candidate:/ {print $2; exit}')
+          test -n "$candidate" && test "$candidate" != '(none)'
+          sudo apt-get install -y --no-install-recommends "blender=$candidate" python3-numpy xvfb xauth ffmpeg
+          { blender --version; dpkg-query -W blender python3-numpy; sha256sum "$(command -v blender)"; } > "$out/toolchain.txt"
+          blender -b --factory-startup --python-exit-code 1 --python-expr 'import numpy; print(numpy.__version__)' > "$out/numpy.txt"
+      - name: Native evaluated mesh and rendering
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/skin"
+          xvfb-run -a blender -b --factory-startup --python-exit-code 1 --python experiments/weighted-rig/blender_probe.py -- "$out" 2>&1 | tee "$out/blender.txt"
+          ffmpeg -hide_banner -loglevel error -y -framerate 12 -i "$out/frame_%03d.png" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$out/skin.mp4"
+          ffmpeg -v error -i "$out/skin.mp4" -f null -
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: weighted-blender
+          path: |
+            ${{ runner.temp }}/skin/*.json
+            ${{ runner.temp }}/skin/*.glb
+            ${{ runner.temp }}/skin/*.txt
+            ${{ runner.temp }}/skin/*.mp4
+            ${{ runner.temp }}/skin/frame_000.png
+            ${{ runner.temp }}/skin/frame_012.png
+            ${{ runner.temp }}/skin/frame_024.png
+          if-no-files-found: warn
+          retention-days: 7
