@@ -7,8 +7,11 @@ assert hashlib.sha256((out/'fixture.glb').read_bytes()).hexdigest()==oracle['fix
 bpy.ops.wm.read_factory_settings(use_empty=True)
 assert 'FINISHED' in bpy.ops.import_scene.gltf(filepath=str(out/'fixture.glb'))
 scene=bpy.context.scene
-arms=[o for o in scene.objects if o.type=='ARMATURE'];meshes=[o for o in scene.objects if o.type=='MESH']
+arms=[o for o in scene.objects if o.type=='ARMATURE'];all_meshes=[o for o in scene.objects if o.type=='MESH'];meshes=[o for o in all_meshes if any(m.type=='ARMATURE' for m in o.modifiers)]
+print('NATIVE_OBJECT_INVENTORY',[(o.name,o.type,len(o.data.vertices) if o.type=='MESH' else None,[m.type for m in o.modifiers]) for o in scene.objects],flush=True)
 assert len(arms)==len(meshes)==1,(len(arms),len(meshes))
+# Blender may create a non-surface importer helper mesh. Do not ignore a visible surface.
+assert all(o.hide_render or len(o.data.polygons)==0 for o in all_meshes if o not in meshes),[(o.name,len(o.data.polygons),o.hide_render) for o in all_meshes if o not in meshes]
 arm=arms[0];mesh=meshes[0];assert set(arm.data.bones.keys())=={'RootJoint','TipJoint'}
 assert any(m.type=='ARMATURE' for m in mesh.modifiers)
 assert arm.animation_data and arm.animation_data.action
