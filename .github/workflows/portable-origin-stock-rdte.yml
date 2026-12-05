@@ -1,0 +1,125 @@
+name: Portable origin and stock appliance qualification
+
+on:
+  push:
+    branches: [experiment/portable-origin-stock-20261205]
+    paths:
+      - '.github/workflows/portable-origin-stock-rdte.yml'
+      - 'tests/fixtures/portable-origin/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-origin-stock-qualification
+  cancel-in-progress: false
+
+jobs:
+  origin:
+    if: github.repository == 'SupraShellScripts/github-ops-lab'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - name: Checkout only the public smoke fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/portable-origin
+      - name: Admit standard hosted environment and actual NGINX
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if ! command -v nginx >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends nginx
+          fi
+          nginx -V 2>&1 | grep -q http_auth_request_module
+          nginx -v
+          python3 --version
+          uname -m
+      - name: Exercise process identities and isolated origin
+        run: |
+          set -euo pipefail
+          sudo -n python3 -B tests/fixtures/portable-origin/origin_smoke.py
+
+  stock-version:
+    if: github.repository == 'SupraShellScripts/github-ops-lab'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch exact published lifecycle donor
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: SupraShellScripts/github-ops-lab
+          ref: 981dc6a49d9d8cbf837e512d716abcb6cbc4540a
+          path: lifecycle-source
+          persist-credentials: false
+          sparse-checkout: tests/fixtures/truenas-stock-account-lifecycle
+      - name: Fetch exact published disposable boot donor
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: SemperSupra/agent-dispatch
+          ref: c4b933939f4bd5f71ee22b0dc852d77178487623
+          path: boot-source
+          persist-credentials: false
+          sparse-checkout: rdte/truenas-stock-preflight
+      - name: Admit standard runner and exact stock donor
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C lifecycle-source rev-parse HEAD)" = 981dc6a49d9d8cbf837e512d716abcb6cbc4540a
+          test "$(git -C boot-source rev-parse HEAD)" = c4b933939f4bd5f71ee22b0dc852d77178487623
+          sudo -n python3 -B boot-source/rdte/truenas-stock-preflight/root_kvm.py
+      - name: Verify published release checksum and adapt public donor
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, pathlib, re, urllib.request
+          root = pathlib.Path('boot-source/rdte/truenas-stock-preflight')
+          lifecycle = pathlib.Path('lifecycle-source/tests/fixtures/truenas-stock-account-lifecycle/lifecycle.py')
+          original = 'af5c8cea73d6258429aa0cad4b1a30732bd85db36b1ce9ce14a55be8f419d7bc'
+          expected = '54ce9441ce66966a392e28f63604ca3c2c083d0bec4db7bb5af2f74f7a007c8e'
+          url = 'https://download.truenas.com/TrueNAS-SCALE-Goldeye/25.10.7/TrueNAS-SCALE-25.10.7.iso.sha256'
+          with urllib.request.urlopen(url, timeout=30) as reply:
+              body = reply.read(4096).decode('ascii')
+          assert re.search(r'\b' + expected + r'\b', body), 'unexpected official checksum'
+          for path in (root/'stock_first_boot.py', root/'stock_auth_hil.py', lifecycle):
+              source = path.read_text()
+              assert '25.10.8' in source
+              adapted = source.replace('25.10.8', '25.10.7')
+              if path.name == 'stock_first_boot.py':
+                  assert adapted.count(original) == 1
+                  adapted = adapted.replace(original, expected)
+              path.write_text(adapted)
+              compile(adapted, path.name, 'exec')
+              print(path.name, hashlib.sha256(adapted.encode()).hexdigest())
+          print('Version/checksum change only; prior exact framebuffer guards are retained and may fail on this version.')
+          PY
+      - name: Install public disposable guest dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils python3-websocket
+          base=boot-source/rdte/truenas-stock-preflight
+          python3 -B "$base/stock_auth_hil.py"
+          node --check "$base/browser_capture.cjs"
+          npm --prefix "$base" install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+      - name: Run stock synthetic account lifecycle without a product checkout
+        run: |
+          set -euo pipefail
+          sudo -n python3 -B lifecycle-source/tests/fixtures/truenas-stock-account-lifecycle/lifecycle.py "$PWD/boot-source/rdte/truenas-stock-preflight"
+      - name: Retain only public stock guest observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stock-25-10-7-synthetic-observations
+          path: |
+            boot-source/rdte/truenas-stock-preflight/results/stock-auth-method-report.json
+            boot-source/rdte/truenas-stock-preflight/results/truenas25.10.7-stock-disk-firstboot-*.png
+            boot-source/rdte/truenas-stock-preflight/results/truenas25.10.7-bootstrap-login-readonly.png
+          if-no-files-found: warn
+          retention-days: 7
