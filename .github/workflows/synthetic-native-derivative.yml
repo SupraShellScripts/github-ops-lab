@@ -1,0 +1,118 @@
+name: Synthetic native derivative and acknowledgement qualification
+on:
+  push:
+    branches: [experiment/synthetic-native-derivative-20261205]
+    paths: ['.github/workflows/synthetic-native-derivative.yml']
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-native-derivative-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [original, merged, split]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Read exact published synthetic artifact and pinned engine
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/native"
+          mkdir -p "$out" "$RUNNER_TEMP/godot-bin"
+          case "$FIXTURE" in
+            original) aid=15878805400; zipsha=cdf4252451a0642fec24198083d18a4861fdfccc05e86ea27f5d23f88edc2894; member=fixture.glb; meshsha=5d500f4380b0635e8abf7a60d030f3285d608dec8bd4f15a019a0fdd6db64f28;;
+            merged) aid=15878805400; zipsha=cdf4252451a0642fec24198083d18a4861fdfccc05e86ea27f5d23f88edc2894; member=roundtrip.glb; meshsha=6d8b908c123f71927f6381559fe8f5b16851cdcab06650743b359d87c37abc51;;
+            split) aid=15877863011; zipsha=203c1bd1a09c65e854e45c5b96a35ab7dbe8c32bff4eb362f797e7b1f9fef84a; member=roundtrip.glb; meshsha=c5e7d38550e4ff8a53dd668e6fd09985a5fb0e33bbab8ab29a078aee08443afa;;
+            *) exit 2;;
+          esac
+          curl --fail --location --retry 2 --max-time 120 --header "Authorization: Bearer $GH_TOKEN" --header 'Accept: application/vnd.github+json' --output "$RUNNER_TEMP/donor.zip" "https://api.github.com/repos/SupraShellScripts/github-ops-lab/actions/artifacts/$aid/zip"
+          echo "$zipsha  donor.zip" | (cd "$RUNNER_TEMP"; sha256sum -c -)
+          unzip -p "$RUNNER_TEMP/donor.zip" "$member" > "$out/fixture.glb"
+          echo "$meshsha  fixture.glb" | (cd "$out"; sha256sum -c -)
+          curl --fail --location --retry 2 --max-time 180 --output "$RUNNER_TEMP/godot.zip" https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip
+          echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip' | (cd "$RUNNER_TEMP"; sha256sum -c -)
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot-bin"
+          bin="$RUNNER_TEMP/godot-bin/Godot_v4.5.1-stable_linux.x86_64"
+          chmod +x "$bin"
+          { "$bin" --version; sha256sum "$bin"; } > "$out/toolchain.txt"
+      - name: Independent native playback and split-clip negative control
+        shell: bash
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/native"
+          bin="$RUNNER_TEMP/godot-bin/Godot_v4.5.1-stable_linux.x86_64"
+          set +e
+          "$bin" --headless --path experiments/articulated-fixture --script res://strict_godot_probe.gd -- "$out" > "$out/playback.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$out/playback.txt"
+          if [ "$FIXTURE" = split ]; then
+            test "$rc" -eq 1
+            grep -F 'UNSYNCED_CLIPS count=2' "$out/playback.txt"
+            test ! -e "$out/godot_receipt.json"
+            echo 'EXPECTED_SPLIT_REJECTED' > "$out/verdict.txt"
+          else
+            test "$rc" -eq 0
+            python3 - "$out/godot_receipt.json" <<'PY'
+          import json,math,sys
+          r=json.load(open(sys.argv[1]))
+          assert r['clip_count']==1 and r['clip']=='Cycle' and abs(r['duration_s']-2)<.01 and len(r['poses'])==5
+          err=0
+          for p,u in zip(r['poses'],(0,.25,.5,.75,1)):
+              assert abs(p['u']-u)<1e-8
+              v=1-abs(2*u-1);a=math.pi/2*v
+              expected={'arm':[math.cos(a),math.sin(a),0],'anchor':[0,0,0],'slide':[1.25*v,0,1.5]}
+              err=max(err,*(abs(x-y) for k,q in expected.items() for x,y in zip(p[k],q)))
+          assert err<.002,err
+          print("INDEPENDENT_POSE_ORACLE",err)
+          PY
+            echo 'NATIVE_SINGLE_CLIP_PASS' > "$out/verdict.txt"
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: native-${{ matrix.fixture }}
+          path: |
+            ${{ runner.temp }}/native/*.txt
+            ${{ runner.temp }}/native/*.json
+          if-no-files-found: warn
+          retention-days: 7
+  acknowledgements:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Matched acknowledgement faults and repeatability
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/acks"
+          python3 experiments/articulated-fixture/acknowledgement.py "$RUNNER_TEMP/acks/first.json"
+          python3 experiments/articulated-fixture/acknowledgement.py "$RUNNER_TEMP/acks/second.json"
+          cmp "$RUNNER_TEMP/acks/first.json" "$RUNNER_TEMP/acks/second.json"
+          sha256sum "$RUNNER_TEMP/acks/first.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: acknowledgement-receipts
+          path: ${{ runner.temp }}/acks/*.json
+          if-no-files-found: warn
+          retention-days: 7
