@@ -1,0 +1,55 @@
+name: Synthetic weighted rig Blender custom-shape qualification
+on:
+  push:
+    branches: [experiment/synthetic-weighted-rig-blender-shapes-20261205]
+    paths: ['.github/workflows/synthetic-weighted-rig-blender-shapes.yml']
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-weighted-rig-shapes-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  blender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Generate original weighted skin and prepare Blender
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/skin"
+          python3 experiments/weighted-rig/generate.py "$out"
+          sudo apt-get update -qq
+          candidate=$(apt-cache policy blender | awk '/Candidate:/ {print $2; exit}')
+          test -n "$candidate" && test "$candidate" != '(none)'
+          sudo apt-get install -y --no-install-recommends "blender=$candidate" python3-numpy xvfb xauth ffmpeg
+          { blender --version; dpkg-query -W blender python3-numpy; sha256sum "$(command -v blender)"; } > "$out/toolchain.txt"
+          blender -b --factory-startup --python-exit-code 1 --python-expr 'import numpy; print(numpy.__version__)' > "$out/numpy.txt"
+      - name: Native evaluated mesh and rendering
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/skin"
+          xvfb-run -a blender -b --factory-startup --python-exit-code 1 --python experiments/weighted-rig/blender_probe.py -- "$out" 2>&1 | tee "$out/blender.txt"
+          ffmpeg -hide_banner -loglevel error -y -framerate 12 -i "$out/frame_%03d.png" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$out/skin.mp4"
+          ffmpeg -v error -i "$out/skin.mp4" -f null -
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: weighted-blender
+          path: |
+            ${{ runner.temp }}/skin/*.json
+            ${{ runner.temp }}/skin/*.glb
+            ${{ runner.temp }}/skin/*.txt
+            ${{ runner.temp }}/skin/*.mp4
+            ${{ runner.temp }}/skin/frame_000.png
+            ${{ runner.temp }}/skin/frame_012.png
+            ${{ runner.temp }}/skin/frame_024.png
+          if-no-files-found: warn
+          retention-days: 7

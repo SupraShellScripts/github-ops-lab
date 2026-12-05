@@ -11,7 +11,13 @@ arms=[o for o in scene.objects if o.type=='ARMATURE'];all_meshes=[o for o in sce
 print('NATIVE_OBJECT_INVENTORY',[(o.name,o.type,len(o.data.vertices) if o.type=='MESH' else None,[m.type for m in o.modifiers]) for o in scene.objects],flush=True)
 assert len(arms)==len(meshes)==1,(len(arms),len(meshes))
 # Blender may create a non-surface importer helper mesh. Do not ignore a visible surface.
-assert all(o.hide_render or len(o.data.polygons)==0 for o in all_meshes if o not in meshes),[(o.name,len(o.data.polygons),o.hide_render) for o in all_meshes if o not in meshes]
+shapes={b.custom_shape for rig in arms for b in rig.pose.bones if b.custom_shape is not None}
+extras=[o for o in all_meshes if o not in meshes]
+print('CUSTOM_SHAPE_INVENTORY',[(o.name,o in shapes,[c.name for c in o.users_collection]) for o in extras],flush=True)
+assert all(o in shapes or o.hide_render or len(o.data.polygons)==0 for o in extras),[(o.name,o in shapes,len(o.data.polygons),o.hide_render) for o in extras]
+# Only importer-owned bone display geometry may be excluded from this review camera.
+for o in extras:
+    if o in shapes:o.hide_render=True
 arm=arms[0];mesh=meshes[0];assert set(arm.data.bones.keys())=={'RootJoint','TipJoint'}
 assert any(m.type=='ARMATURE' for m in mesh.modifiers)
 assert arm.animation_data and arm.animation_data.action
