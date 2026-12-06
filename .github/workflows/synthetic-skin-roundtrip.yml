@@ -1,0 +1,88 @@
+name: Synthetic weighted skin interchange and native occupancy queries
+on:
+  push:
+    branches: [experiment/synthetic-skin-roundtrip-20261206]
+    paths: ['.github/workflows/synthetic-skin-roundtrip.yml']
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-skin-roundtrip-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  roundtrip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Pinned original and native Blender export
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/skin"
+          python3 experiments/weighted-rig/generate.py "$out"
+          echo '6398a0445d062ba72738d3bbd3d13e6859d4313b740cd9ee4e115a3ef354c210  fixture.glb' | (cd "$out"; sha256sum -c -)
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends blender python3-numpy
+          { blender --version; dpkg-query -W blender python3-numpy; sha256sum "$(command -v blender)"; } > "$out/toolchain.txt"
+          blender -b --factory-startup --python-exit-code 1 --python experiments/weighted-rig/roundtrip_probe.py -- "$out" 2>&1 | tee "$out/export.txt"
+      - name: Native Godot derivative playback against original analytic oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/skin"
+          mkdir -p "$out/derivative"
+          python3 - "$out" <<'PY'
+          import hashlib,json,pathlib,shutil,sys
+          p=pathlib.Path(sys.argv[1]);r=json.loads((p/'roundtrip_inventory.json').read_text());o=json.loads((p/'oracle.json').read_text())
+          assert r['original_sha256']==o['fixture_sha256'] and hashlib.sha256((p/'roundtrip.glb').read_bytes()).hexdigest()==r['derivative_sha256']
+          shutil.copyfile(p/'roundtrip.glb',p/'derivative/fixture.glb')
+          o['fixture_sha256']=r['derivative_sha256']
+          (p/'derivative/oracle.json').write_text(json.dumps(o,sort_keys=True,indent=2)+'\n')
+          PY
+          mkdir -p "$RUNNER_TEMP/godot-bin"
+          curl --fail --location --retry 2 --max-time 180 --output "$RUNNER_TEMP/godot.zip" https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip
+          echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip' | (cd "$RUNNER_TEMP"; sha256sum -c -)
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot-bin"
+          bin="$RUNNER_TEMP/godot-bin/Godot_v4.5.1-stable_linux.x86_64"
+          chmod +x "$bin"
+          "$bin" --headless --path experiments/weighted-rig --script res://godot_probe.gd -- "$out/derivative" 2>&1 | tee "$out/derivative/playback.txt"
+          test -s "$out/derivative/godot_skin_receipt.json"
+          echo 'DERIVATIVE_NATIVE_PASS'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: weighted-roundtrip
+          path: ${{ runner.temp }}/skin/
+          if-no-files-found: warn
+          retention-days: 7
+  physics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Native shape-query controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/physics"
+          mkdir -p "$out"
+          mkdir -p "$RUNNER_TEMP/godot-bin"
+          curl --fail --location --retry 2 --max-time 180 --output "$RUNNER_TEMP/godot.zip" https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip
+          echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip' | (cd "$RUNNER_TEMP"; sha256sum -c -)
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot-bin"
+          bin="$RUNNER_TEMP/godot-bin/Godot_v4.5.1-stable_linux.x86_64"
+          chmod +x "$bin"
+          "$bin" --headless --path experiments/weighted-rig --script res://physics_probe.gd -- "$out" 2>&1 | tee "$out/playback.txt"
+          test -s "$out/physics_receipt.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: native-physics-query
+          path: ${{ runner.temp }}/physics/
+          if-no-files-found: warn
+          retention-days: 7
