@@ -1,0 +1,46 @@
+name: Synthetic continuous motion and two-link reach
+on:
+  push:
+    branches: [experiment/synthetic-motion-clearance-20261206]
+    paths: ['.github/workflows/synthetic-motion-clearance.yml']
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-motion-clearance-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        probe: [sweep, reach]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Pinned Godot native geometry oracle
+        shell: bash
+        env:
+          PROBE: ${{ matrix.probe }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/native"
+          mkdir -p "$out" "$RUNNER_TEMP/godot-bin"
+          curl --fail --location --retry 2 --max-time 180 --output "$RUNNER_TEMP/godot.zip" https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip
+          echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  godot.zip' | (cd "$RUNNER_TEMP"; sha256sum -c -)
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot-bin"
+          bin="$RUNNER_TEMP/godot-bin/Godot_v4.5.1-stable_linux.x86_64"
+          chmod +x "$bin"
+          { "$bin" --version; sha256sum "$bin"; } > "$out/toolchain.txt"
+          "$bin" --headless --path experiments/motion-clearance --script "res://$PROBE.gd" -- "$out" 2>&1 | tee "$out/log.txt"
+          test -s "$out/receipt.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ always() }}
+        with:
+          name: native-${{ matrix.probe }}
+          path: ${{ runner.temp }}/native/
+          if-no-files-found: warn
+          retention-days: 7
