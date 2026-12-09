@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: '.'
+      validator_ref:
+        description: Explicit 40-character validator commit SHA; absent uses legacy mutable main (not attested)
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       repository:
@@ -35,6 +40,11 @@ on:
         required: true
         type: string
         default: .
+      validator_ref:
+        description: Optional immutable 40-character validator SHA; empty uses legacy main
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,17 +55,54 @@ env:
   GIT_CONFIG_VALUE_0: 'false'
 
 jobs:
+  validator_pin:
+    name: Validate explicit validator source pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      pinned: ${{ steps.resolve.outputs.pinned }}
+    steps:
+      - name: Resolve and refuse malformed explicit validator identity
+        id: resolve
+        shell: bash
+        env:
+          REQUESTED_VALIDATOR_REF: ${{ inputs.validator_ref }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$REQUESTED_VALIDATOR_REF" ]]; then
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+            echo "pinned=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$REQUESTED_VALIDATOR_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ref=$REQUESTED_VALIDATOR_REF" >> "$GITHUB_OUTPUT"
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+          else
+            echo 'Explicit validator_ref must be a lowercase 40-hex commit SHA.' >&2
+            exit 1
+          fi
+
   winps51-windows:
     name: winps51-windows
+    needs: validator_pin
     runs-on: windows-latest
     steps:
       - name: Check out validator
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: SupraShellScripts/github-ops-lab
-          ref: main
+          ref: ${{ needs.validator_pin.outputs.ref }}
           path: validator
           persist-credentials: false
+      - name: Verify explicit validator checkout identity
+        if: ${{ needs.validator_pin.outputs.pinned == 'true' }}
+        shell: pwsh
+        env:
+          EXPECTED_VALIDATOR_SHA: ${{ needs.validator_pin.outputs.ref }}
+        run: |
+          $actual = (& git -C validator rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_VALIDATOR_SHA) {
+            throw 'Validator checkout differs from the explicit pinned commit.'
+          }
       - name: Check out public target
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
@@ -75,7 +122,7 @@ jobs:
           if (($scanRoot -ne $targetBase) -and -not $scanRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Requested path escapes the checked-out target repository.' }
           & ./validator/scripts/powershell/Test-PowerShellCompatibility.ps1 -Root $scanRoot -OutputPath (Join-Path $PWD 'evidence/winps51-windows.json') -Lane winps51-windows
       - name: Upload lane evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ps-compat-winps51-windows
           path: evidence/winps51-windows.json
@@ -84,15 +131,26 @@ jobs:
 
   ps7-windows:
     name: ps7-windows
+    needs: validator_pin
     runs-on: windows-latest
     steps:
       - name: Check out validator
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: SupraShellScripts/github-ops-lab
-          ref: main
+          ref: ${{ needs.validator_pin.outputs.ref }}
           path: validator
           persist-credentials: false
+      - name: Verify explicit validator checkout identity
+        if: ${{ needs.validator_pin.outputs.pinned == 'true' }}
+        shell: pwsh
+        env:
+          EXPECTED_VALIDATOR_SHA: ${{ needs.validator_pin.outputs.ref }}
+        run: |
+          $actual = (& git -C validator rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_VALIDATOR_SHA) {
+            throw 'Validator checkout differs from the explicit pinned commit.'
+          }
       - name: Check out public target
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
@@ -112,7 +170,7 @@ jobs:
           if (($scanRoot -ne $targetBase) -and -not $scanRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Requested path escapes the checked-out target repository.' }
           & ./validator/scripts/powershell/Test-PowerShellCompatibility.ps1 -Root $scanRoot -OutputPath (Join-Path $PWD 'evidence/ps7-windows.json') -Lane ps7-windows
       - name: Upload lane evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ps-compat-ps7-windows
           path: evidence/ps7-windows.json
@@ -121,15 +179,26 @@ jobs:
 
   ps7-linux:
     name: ps7-linux
+    needs: validator_pin
     runs-on: ubuntu-latest
     steps:
       - name: Check out validator
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: SupraShellScripts/github-ops-lab
-          ref: main
+          ref: ${{ needs.validator_pin.outputs.ref }}
           path: validator
           persist-credentials: false
+      - name: Verify explicit validator checkout identity
+        if: ${{ needs.validator_pin.outputs.pinned == 'true' }}
+        shell: pwsh
+        env:
+          EXPECTED_VALIDATOR_SHA: ${{ needs.validator_pin.outputs.ref }}
+        run: |
+          $actual = (& git -C validator rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_VALIDATOR_SHA) {
+            throw 'Validator checkout differs from the explicit pinned commit.'
+          }
       - name: Check out public target
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
@@ -149,7 +218,7 @@ jobs:
           if (($scanRoot -ne $targetBase) -and -not $scanRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Requested path escapes the checked-out target repository.' }
           & ./validator/scripts/powershell/Test-PowerShellCompatibility.ps1 -Root $scanRoot -OutputPath (Join-Path $PWD 'evidence/ps7-linux.json') -Lane ps7-linux
       - name: Upload lane evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ps-compat-ps7-linux
           path: evidence/ps7-linux.json
@@ -158,15 +227,26 @@ jobs:
 
   ps7-macos:
     name: ps7-macos
+    needs: validator_pin
     runs-on: macos-latest
     steps:
       - name: Check out validator
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: SupraShellScripts/github-ops-lab
-          ref: main
+          ref: ${{ needs.validator_pin.outputs.ref }}
           path: validator
           persist-credentials: false
+      - name: Verify explicit validator checkout identity
+        if: ${{ needs.validator_pin.outputs.pinned == 'true' }}
+        shell: pwsh
+        env:
+          EXPECTED_VALIDATOR_SHA: ${{ needs.validator_pin.outputs.ref }}
+        run: |
+          $actual = (& git -C validator rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_VALIDATOR_SHA) {
+            throw 'Validator checkout differs from the explicit pinned commit.'
+          }
       - name: Check out public target
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
@@ -186,7 +266,7 @@ jobs:
           if (($scanRoot -ne $targetBase) -and -not $scanRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Requested path escapes the checked-out target repository.' }
           & ./validator/scripts/powershell/Test-PowerShellCompatibility.ps1 -Root $scanRoot -OutputPath (Join-Path $PWD 'evidence/ps7-macos.json') -Lane ps7-macos
       - name: Upload lane evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ps-compat-ps7-macos
           path: evidence/ps7-macos.json
@@ -195,7 +275,7 @@ jobs:
 
   compare:
     name: Compare WinPS 5.1 and PS7 evidence
-    needs: [winps51-windows, ps7-windows, ps7-linux, ps7-macos]
+    needs: [validator_pin, winps51-windows, ps7-windows, ps7-linux, ps7-macos]
     if: ${{ always() && needs.winps51-windows.result == 'success' && needs.ps7-windows.result == 'success' && needs.ps7-linux.result == 'success' && needs.ps7-macos.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
@@ -203,9 +283,19 @@ jobs:
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: SupraShellScripts/github-ops-lab
-          ref: main
+          ref: ${{ needs.validator_pin.outputs.ref }}
           path: validator
           persist-credentials: false
+      - name: Verify explicit validator checkout identity
+        if: ${{ needs.validator_pin.outputs.pinned == 'true' }}
+        shell: pwsh
+        env:
+          EXPECTED_VALIDATOR_SHA: ${{ needs.validator_pin.outputs.ref }}
+        run: |
+          $actual = (& git -C validator rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_VALIDATOR_SHA) {
+            throw 'Validator checkout differs from the explicit pinned commit.'
+          }
       - name: Download lane evidence
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -218,7 +308,7 @@ jobs:
           ./validator/scripts/powershell/Compare-PowerShellCompatibility.ps1 -ResultsRoot ./lane-evidence -OutputPath ./comparison/powershell-compatibility.json -RequireWinPS51AndPS7
       - name: Upload comparison evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: powershell-compatibility-comparison
           path: comparison/powershell-compatibility.json

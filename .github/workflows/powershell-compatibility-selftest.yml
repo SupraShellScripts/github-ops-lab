@@ -24,6 +24,7 @@ jobs:
     uses: ./.github/workflows/powershell-compatibility.yml
     with:
       path: tests/fixtures/powershell-reusable-compatible
+      validator_ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
   real-windows-engines:
     name: Real WinPS 5.1 vs PS7
@@ -64,7 +65,7 @@ jobs:
           if ($comparison.crossEngineParseFailureCount -ne 1) { throw 'Expected exactly one cross-engine parse incompatibility.' }
 
       - name: Upload self-test evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: powershell-compat-selftest-windows
           path: evidence/*.json
@@ -81,6 +82,59 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
+
+      - name: Adversarial explicit validator source-pin contract
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tempfile
+          path = pathlib.Path(".github/workflows/powershell-compatibility.yml")
+          source = path.read_text()
+          marker = "      - name: Resolve and refuse malformed explicit validator identity"
+          assert source.count(marker) == 1
+          step = source.split(marker, 1)[1]
+          assert "        run: |\n" in step
+          block = step.split("        run: |\n", 1)[1]
+          body = []
+          for line in block.splitlines():
+              if line.startswith("          "):
+                  body.append(line[10:])
+              elif line.strip() == "" and body:
+                  body.append("")
+              else:
+                  break
+          script = "\n".join(body) + "\n"
+          assert 'set -euo pipefail' in script
+          assert source.count("Verify explicit validator checkout identity") == 5
+          assert source.count("ref: " + "$" + "{{ needs.validator_pin.outputs.ref }}") == 5
+          cases = [
+              ("legacy-omitted", "", True, "main", "false"),
+              ("exact-lowercase-sha", "a" * 40, True, "a" * 40, "true"),
+              ("invalid-main-as-explicit", "main", False, None, None),
+              ("invalid-uppercase", "A" * 40, False, None, None),
+              ("invalid-short", "a" * 39, False, None, None),
+              ("invalid-long", "a" * 41, False, None, None),
+              ("invalid-dashed", "a" * 20 + "-" + "a" * 19, False, None, None),
+              ("invalid-branch", "feature/unpinned", False, None, None),
+              ("invalid-shell-separator", "a" * 39 + ";", False, None, None),
+              ("invalid-embedded-newline", "a" * 38 + "\nX", False, None, None),
+          ]
+          for name, value, should_pass, want_ref, want_pinned in cases:
+              with tempfile.TemporaryDirectory() as td:
+                  receipt = pathlib.Path(td) / "output"
+                  env = dict(os.environ, REQUESTED_VALIDATOR_REF=value, GITHUB_OUTPUT=str(receipt))
+                  result = subprocess.run(["bash", "-c", script], env=env,
+                                          capture_output=True, text=True, timeout=5)
+                  if (result.returncode == 0) != should_pass:
+                      raise SystemExit(f"{name}: wrong disposition (exit {result.returncode})")
+                  observed = receipt.read_text().splitlines() if receipt.exists() else []
+                  if should_pass and observed != [f"ref={want_ref}", f"pinned={want_pinned}"]:
+                      raise SystemExit(f"{name}: unexpected bounded receipt")
+                  if not should_pass and observed:
+                      raise SystemExit(f"{name}: invalid input emitted a checkout ref")
+          print(f"validator pin resolver PASS: {len(cases)} cases, 5 checkout guards")
+          PY
       - shell: pwsh
         run: |
           if ($PSVersionTable.PSVersion.Major -lt 7) { throw "Expected PowerShell 7+, got $($PSVersionTable.PSVersion)" }
