@@ -107,7 +107,7 @@ jobs:
           script = "\n".join(body) + "\n"
           assert 'set -euo pipefail' in script
           assert source.count("Verify explicit validator checkout identity") == 5
-          assert source.count("ref: ${{ needs.validator_pin.outputs.ref }}") == 5
+          assert source.count("ref: " + "$" + "{{ needs.validator_pin.outputs.ref }}") == 5
           cases = [
               ("legacy-omitted", "", True, "main", "false"),
               ("exact-lowercase-sha", "a" * 40, True, "a" * 40, "true"),
