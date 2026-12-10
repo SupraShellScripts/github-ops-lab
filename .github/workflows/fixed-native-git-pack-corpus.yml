@@ -1,0 +1,26 @@
+name: Fixed native Git pack corpus
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/fixed-native-git-pack-corpus.yml'
+      - 'tests/fixed-native-git-pack-corpus.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: python3 tests/fixed-native-git-pack-corpus.py
+        env:
+          PACK_FIXTURE_OUTPUT: ${{ runner.temp }}/fixed-native-git-pack-corpus
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fixed-native-git-pack-corpus
+          path: ${{ runner.temp }}/fixed-native-git-pack-corpus
+          if-no-files-found: error
+          retention-days: 7
