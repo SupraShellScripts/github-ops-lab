@@ -1,0 +1,61 @@
+name: Anonymous Enron structural DOE
+on:
+  push:
+    branches: [qual/enron-structural-doe-20261222]
+    paths:
+      - '.github/workflows/enron-structural-doe.yml'
+      - 'experiments/enron-structure/structural_doe.py'
+permissions:
+  contents: read
+concurrency:
+  group: enron-structural-doe-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: C2
+            reps: 99
+          - arm: C3
+            reps: 19
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Fetch and verify published anonymous numeric vectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/enron-numeric"
+          mkdir -p "$input"
+          base='https://raw.githubusercontent.com/hypernetwork-research-group/motif_representation_learning/40dfe456055faca6d097fc8614c701163b6c254c/datasets/__datasets__/email-Enron-full/email-Enron-full-'
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 60 --max-filesize 1000000 "${base}nverts.txt" -o "$input/nverts.txt"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 60 --max-filesize 1000000 "${base}simplices.txt" -o "$input/simplices.txt"
+          cd "$input"
+          printf '%s\n' '9f579d7c1c4a3f5db33e663525f2c271d794799a8900b3cd79f7f00d29b046f7  nverts.txt' 'd6b1fa146d5c9a764e611139afa1b976454c8ea0eb76e793e5a859ea215f4151  simplices.txt' | sha256sum --check
+      - name: Install pinned public numerical dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/enron-venv"
+          "$RUNNER_TEMP/enron-venv/bin/python" -m pip --disable-pip-version-check install --only-binary=:all: --no-cache-dir numpy==2.3.5 scipy==1.17.0 scikit-learn==1.8.0 joblib==1.5.3 threadpoolctl==3.6.0
+      - name: Run fixed aggregate-only matrix cell
+        shell: bash
+        run: |
+          set -euo pipefail
+          shasum -a 256 experiments/enron-structure/structural_doe.py
+          "$RUNNER_TEMP/enron-venv/bin/python" -B experiments/enron-structure/structural_doe.py --input "$RUNNER_TEMP/enron-numeric" --arm "${{ matrix.arm }}" --reps "${{ matrix.reps }}" > "$RUNNER_TEMP/receipt.json"
+          sha256sum "$RUNNER_TEMP/receipt.json"
+          cat "$RUNNER_TEMP/receipt.json"
+      - name: Remove scratch numeric data
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/enron-numeric/nverts.txt" "$RUNNER_TEMP/enron-numeric/simplices.txt"
