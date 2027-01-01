@@ -2,7 +2,7 @@ name: Native Git consensus application network
 on:
   push:
     branches:
-      - rdte/validator-recovery-20270101
+      - rdte/ledger-witness-20270101
     paths:
       - 'tests/fixtures/git-consensus-network/**'
       - '.github/workflows/git-consensus-network.yml'
@@ -184,6 +184,10 @@ jobs:
           printf '%s' "$tx" | jq -e '(.error==null) and ((.result.check_tx.code // 0)==0) and ((.result.tx_result.code // .result.deliver_tx.code // 0)==0) and (.result.height|tonumber>0)' >/dev/null
           th=$(printf '%s' "$tx" | jq -r '.result.height|tonumber')
           for i in 0 1 2 3; do wait_height "$i" "$((th+2))"; test "$(rpc "$i" 'abci_query?data=0x6b' | jq -er '.result.response.value')" = "$(printf '%s' "$digest" | base64 -w0)"; done
+          if test "$v" = 1; then
+           prior_height="$th"
+           rpc 0 "commit?height=$((th+1))" > "$root/first.json"
+          fi
           echo "PASS network product revision $v at height $th"
           done
           rpc 0 "commit?height=$((th+1))" > "$root/signed-commit.json"
@@ -251,12 +255,23 @@ jobs:
           echo "PASS replay rejects earlier changed Git record under identical certified tip state"
           echo "PASS verified signed next-header proof survives GC and cold native clone; changed state denied"
           "$root/app" scale
+          prior=$(g rev-parse "${commits[0]}~$((th-prior_height))")
+          g show "$prior:state.txt" > "$root/first.state"
+          "$root/app" verify "$root/trusted.genesis.json" "$root/first.json" "$root/first.state"
+          "$root/app" lineage "$repo" "$prior" "$root/first.state"
+          oldcommit=$(g hash-object -w --stdin < "$root/first.json")
+          oldstate=$(g hash-object -w --stdin < "$root/first.state")
+          firsttree=$(printf '100644 blob %s\tgenesis.json\n100644 blob %s\tcommit.json\n100644 blob %s\tstate.txt\n100644 blob %s\tpublic.der\n100644 blob %s\tr1.json\n' "$b1" "$oldcommit" "$oldstate" "$pk" "$r1" | g mktree)
+          firstproof=$(g commit-tree "$firsttree" -p "$prior" -m 'Synthetic first product checkpoint')
+          g update-ref refs/heads/first "$firstproof" ""
           mkdir "$RUNNER_TEMP/git-proof"
+          g bundle create "$RUNNER_TEMP/git-proof/first.bundle" refs/heads/first
+          echo "PASS first=$firstproof latest=$proof chain heights $prior_height $th"
           git --git-dir="$root/cold.git" bundle create "$RUNNER_TEMP/git-proof/certified.bundle" refs/heads/certified
           cp "$root/trusted.genesis.json" "$RUNNER_TEMP/git-proof/trusted-genesis.json"
           git --git-dir="$root/cold.git" bundle verify "$RUNNER_TEMP/git-proof/certified.bundle"
           git bundle list-heads "$RUNNER_TEMP/git-proof/certified.bundle"
-          (cd "$RUNNER_TEMP/git-proof" && sha256sum certified.bundle trusted-genesis.json > SHA256SUMS && cat SHA256SUMS)
+          (cd "$RUNNER_TEMP/git-proof" && sha256sum first.bundle certified.bundle trusted-genesis.json > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: synthetic-native-git-proof
