@@ -166,7 +166,7 @@ jobs:
              echo "PASS $profile earlier state substitution refused"
             )
           done
-          cat > publish.sh <<'END'
+          cat > preseed.sh <<'END'
           #!/usr/bin/env bash
           # Synthetic single-origin test. Each writer and the retirement service use one stable advisory lock.
           set -euo pipefail
@@ -233,13 +233,19 @@ jobs:
            echo released
           )
           for fmt in sha1 sha256; do
-           for mode in unsafe held retire-first crash-before crash-after fanout missing changed; do
+           for mode in preseed; do
             d="$root/$fmt-$mode"
             mkdir -p "$d/private" "$d/out"
             git init -q --bare --object-format="$fmt" "$d/control"
             g symbolic-ref HEAD refs/heads/control
             write_state "" active pending
             case "$mode" in
+             preseed)
+              cp "$root/source" "$d/out/product"
+              retire
+              test "$(g show HEAD:receipt)" = "retired delivered $digest"
+              echo "CONTROL $fmt matching pre-existing file incorrectly credited as a delivery"
+              continue;;
              unsafe|held)
               publish "$mode" > "$d/reply" & pub=$!
               wait_for "$d/ready"
@@ -293,8 +299,154 @@ jobs:
            done
           done
           END
+          cat > origin.sh <<'END'
+          #!/usr/bin/env bash
+          # Synthetic single-origin test. Each writer and the retirement service use one stable advisory lock.
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
+          export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+          root=$(mktemp -d)
+          trap 'rm -rf "$root"' EXIT
+          echo '4fced28f45f092dd1b76024ac4dc6bc2cf3837789ad0e040e8ed854866c9d495  product.bundle' | sha256sum -c -
+          git clone -q --bare -b certified product.bundle "$root/proof"
+          git --git-dir="$root/proof" show HEAD:r2.json > "$root/source"
+          digest=$(sha256sum "$root/source"|cut -d' ' -f1)
+          g(){ git --git-dir="$d/control" "$@"; }
+          wait_for(){ local i; for i in {1..500}; do if test -f "$1"; then return 0; fi; sleep .01; done; return 1; }
+          write_state(){
+           local old="$1" grant="$2" effect="$3" blob tree new
+           local -a p=()
+           if test -n "$old"; then p=(-p "$old"); fi
+           blob=$(printf '%s %s %s\n' "$grant" "$effect" "$digest" | g hash-object -w --stdin)
+           tree=$(printf '100644 blob %s\treceipt\n' "$blob"|g mktree)
+           new=$(g commit-tree "$tree" "${p[@]}" -m "$grant $effect")
+           g update-ref refs/heads/control "$new" "$old"
+          }
+          inspect(){
+           tip=$(g rev-parse HEAD) || return 42
+           read -r grant effect expected extra < <(g show "$tip:receipt") || return 42
+           test "$expected" = "$digest" && test -z "$extra" || return 42
+           case "$grant:$effect" in active:pending|active:delivered|retired:pending|retired:delivered) ;; *) return 42;; esac
+           if test -L "$d/out/product"; then return 42; fi
+           if test -e "$d/out/product"; then
+             test -f "$d/out/product" && ! test -L "$d/out/product" || return 42
+             cmp -s "$root/source" "$d/out/product" || return 42
+             if test "$effect" = pending; then
+               test "$grant" = active || return 42
+               test -f "$d/private/payload" && test ! -L "$d/private/payload" && test "$d/private/payload" -ef "$d/out/product" || return 42
+               write_state "$tip" active delivered || return 42
+               tip=$(g rev-parse HEAD) || return 42; effect=delivered
+             fi
+           elif test "$effect" = delivered; then return 42
+           fi
+           if test -e "$d/private/payload"; then rm -- "$d/private/payload" || return 42; fi
+          }
+          retire()(
+           exec 9>>"$d/lock" || exit 43
+           touch "$d/retiring"
+           flock -x -w 10 9 || exit 43
+           inspect || exit $?
+           if test "$grant" = active; then write_state "$tip" retired "$effect" || exit 46; fi
+           touch "$d/retired"
+          )
+          publish()(
+           local mode="$1"
+           if test "$mode" != unsafe; then exec 9>>"$d/lock" || exit 43; flock -x -w 10 9 || exit 43; fi
+           inspect || exit $?
+           if test "$grant" != active || test "$effect" != pending; then echo refused; exit 0; fi
+           local tmp
+           tmp="$d/private/payload"
+           if test "$mode" = unsafe; then tmp="$d/private/uncoordinated"; fi
+           test ! -e "$tmp" && test ! -L "$tmp" || exit 44
+           cp "$root/source" "$tmp" || exit 44
+           test "$(sha256sum "$tmp"|cut -d' ' -f1)" = "$expected" || exit 44
+           if test "$mode" = unsafe || test "$mode" = held; then touch "$d/ready"; wait_for "$d/resume"; fi
+           if test "$mode" = crash-before; then kill -KILL "$BASHPID"; fi
+           ln -T "$tmp" "$d/out/product" || exit 45
+           if test "$mode" = crash-after; then kill -KILL "$BASHPID"; fi
+           if test "$mode" != unsafe; then write_state "$tip" active delivered || exit 46; fi
+           rm "$tmp"
+           echo released
+          )
+          for fmt in sha1 sha256; do
+           for mode in unsafe held retire-first crash-before crash-after fanout missing changed preseed substitute; do
+            d="$root/$fmt-$mode"
+            mkdir -p "$d/private" "$d/out"
+            git init -q --bare --object-format="$fmt" "$d/control"
+            g symbolic-ref HEAD refs/heads/control
+            write_state "" active pending
+            case "$mode" in
+             preseed|substitute)
+              if test "$mode" = substitute; then
+               rc=0; publish crash-after > "$d/reply" 2>"$d/crash" || rc=$?
+               test "$rc" = 137
+               rm "$d/out/product"
+              fi
+              cp "$root/source" "$d/out/product"
+              rc=0; publish normal > "$d/retry" || rc=$?
+              test "$rc" = 42 && test ! -s "$d/retry" || exit 1
+              test "$(g show HEAD:receipt)" = "active pending $digest"
+              echo "PASS $fmt $mode matching bytes without staging link refused"
+              continue;;
+             unsafe|held)
+              publish "$mode" > "$d/reply" & pub=$!
+              wait_for "$d/ready"
+              test ! -e "$d/out/product"
+              retire & ret=$!
+              wait_for "$d/retiring"
+              if test "$mode" = unsafe; then
+                wait_for "$d/retired"
+                test ! -e "$d/out/product"
+              else
+                if flock -n "$d/lock" true; then exit 1; fi
+                test ! -e "$d/retired"
+              fi
+              touch "$d/resume"
+              wait "$pub"; wait "$ret"
+              cmp "$root/source" "$d/out/product"
+              if test "$mode" = unsafe; then
+               test "$(g show HEAD:receipt)" = "retired pending $digest"
+               echo "CONTROL $fmt separate check allowed publication after retirement"; continue
+              fi;;
+             retire-first) retire; test "$(publish normal)" = refused;;
+             crash-before|crash-after)
+              rc=0; publish "$mode" > "$d/reply" 2>"$d/crash" || rc=$?
+              test "$rc" = 137
+              test ! -s "$d/reply"
+              retire;;
+             fanout)
+              pids=()
+              for i in {1..16}; do publish normal > "$d/reply$i" & pids+=("$!"); done
+              for pid in "${pids[@]}"; do wait "$pid"; done
+              test "$(grep -hx released "$d"/reply*|wc -l)" = 1
+              test "$(grep -hx refused "$d"/reply*|wc -l)" = 15
+              retire;;
+             missing|changed)
+              publish normal > "$d/reply"
+              if test "$mode" = missing; then rm "$d/out/product"; else echo bad > "$d/out/product"; fi
+              rc=0; publish normal > "$d/retry" || rc=$?
+              test "$rc" = 42 && test ! -s "$d/retry" || exit 1
+              echo "PASS $fmt $mode output quarantined"; continue;;
+            esac
+            case "$mode" in
+             retire-first|crash-before) expected=pending; test ! -e "$d/out/product";;
+             *) expected=delivered; cmp "$root/source" "$d/out/product";;
+            esac
+            test "$(publish normal)" = refused
+            test -z "$(ls -A "$d/private")"
+            g gc --prune=now
+            git clone -q --bare --no-local "$d/control" "$d/cold"
+            git --git-dir="$d/cold" fsck --strict --full
+            test "$(git --git-dir="$d/cold" show HEAD:receipt)" = "retired $expected $digest"
+            echo "PASS $fmt $mode retired $expected"
+           done
+          done
+          END
           cp v3/certified.bundle product.bundle
-          sha256sum publish.sh
-          timeout 90 bash publish.sh | tee output
+          sha256sum preseed.sh origin.sh
+          timeout 90 bash preseed.sh | tee control
+          timeout 90 bash origin.sh | tee output
+          test "$(grep -c '^CONTROL ' control)" = 2
           test "$(grep -c '^CONTROL ' output)" = 2
-          test "$(grep -c '^PASS ' output)" = 14
+          test "$(grep -c '^PASS ' output)" = 18
