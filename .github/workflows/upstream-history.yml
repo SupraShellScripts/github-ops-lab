@@ -9,8 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ["2.47.3", "2.56.1"]
-    runs-on: ubuntu-24.04
+        version: ["2.56.1"]
+    runs-on: macos-15
     timeout-minutes: 14
     steps:
       - name: Build pinned Git and exercise native tests
@@ -28,17 +28,14 @@ jobs:
             hash=234c011d07f7a7c8420ad3a1b692e71ec5b5a62a4626b07bc8d20a332eb3b1a8
           fi
           curl -fsSL --retry 2 --max-time 100 -o upstream.tar.gz "$url"
-          echo "$hash  upstream.tar.gz" | sha256sum -c -
+          echo "$hash  upstream.tar.gz" | shasum -a 256 -c -
           mkdir src
           tar -xzf upstream.tar.gz --strip-components=1 -C src
           cd src
-          sudo apt-get -qq update
-          sudo apt-get -qq install --no-install-recommends apache2-bin libcurl4-openssl-dev libexpat1-dev libssl-dev libio-pty-perl zlib1g-dev >/dev/null
-          make -s -j4 NO_TCLTK=1 NO_GETTEXT=1 NO_RUST=1 CFLAGS=-O1 all >../build.log 2>&1 || { tail -35 ../build.log; exit 1; }
+          make -s -j4 NO_OPENSSL=1 NO_CURL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 NO_RUST=1 CFLAGS=-O1 all >../build.log 2>&1 || { tail -35 ../build.log; exit 1; }
           ./git version --build-options
           cd t
-          export GIT_TEST_HTTPD=true
-          suites=(t5510-fetch.sh t5702-protocol-v2.sh)
+          suites=(t5510-fetch.sh)
           failed=0
           for format in sha1 sha256; do
             export GIT_TEST_DEFAULT_HASH="$format"
@@ -59,9 +56,11 @@ jobs:
             tag='skip' if re.search(r'#\s*skip',l,re.I) else ('todo' if l.startswith('not ') else 'xpass') if re.search(r'#\s*TODO',l,re.I) else 'fail' if l.startswith('not ') else 'pass'
             rows[tag]+=1
             if tag!='pass':print('DETAIL',fmt,suite,tag,l[:200])
-          http=[l for l in cases if 'http' in l.lower() and l.startswith('ok ') and '# skip' not in l.lower()]
-          if not http or any(l.lower().startswith('# skip') for l in lines):print('INCOMPLETE',fmt,suite,lines[-6:]);sys.exit(1)
-          print('HTTP',fmt,suite,len(http),http[:3])
+          wanted=['existing references in a case insensitive filesystem','F/D conflict on case insensitive filesystem','D/F conflict on case insensitive filesystem']
+          for title in wanted:
+              matches=[l for l in cases if l.endswith(title) and l.startswith('ok ') and '# skip' not in l.lower()]
+              if len(matches)!=1: print('INCOMPLETE',title,lines[-6:]);sys.exit(1)
+              print('OBSERVED',fmt,matches[0])
           print('RESULT',json.dumps(rows,sort_keys=True))
           if plan!=[len(cases)] or not cases or rows['fail'] or int(status):
               print('INCOMPLETE',fmt,suite,lines[-5:]);sys.exit(1)
