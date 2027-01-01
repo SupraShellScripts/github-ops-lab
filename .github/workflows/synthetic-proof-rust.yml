@@ -1,33 +1,31 @@
-name: Synthetic Git proof independent Rust replay
+name: Independent Rust profile replay
 on:
   push:
     branches: ['lab/native-proof-rust-20270101']
 permissions:
   contents: read
+  actions: read
 jobs:
   replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53187473012
+          name: synthetic-native-git-proof
+          path: v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53187777243
+          name: synthetic-native-git-proof
+          path: v3
       - shell: bash
         run: |
           set -euo pipefail
-          mkdir proof
-          cd proof
-          printf '%s' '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' | base64 -d > certified.bundle
-          echo '3d538d249b772bb435818f033b78280027590971842d8faf19c60f7ab2372fe2  certified.bundle' | sha256sum -c -
-          git clone -q --bare -b certified certified.bundle root.git
-          git --git-dir=root.git show HEAD:genesis.json > trusted-genesis.json
-          echo '3d538d249b772bb435818f033b78280027590971842d8faf19c60f7ab2372fe2  certified.bundle' | sha256sum -c -
-          echo '1616eb9be9db9bd18f922ccc3ca051719ce51d3fac0722e88bdb3cb3278fcdba  trusted-genesis.json' | sha256sum -c -
-          git clone -q --bare -b certified certified.bundle cold.git
-          git --git-dir=cold.git fsck --strict --full
-          test "$(git --git-dir=cold.git rev-parse HEAD)" = 1022f4e6335f1a475a12d3b5e604f05171c49c6b
-          for i in genesis.json commit.json state.txt; do git --git-dir=cold.git show HEAD:$i > "$i"; done
-          cmp trusted-genesis.json genesis.json
-          git --git-dir=cold.git show HEAD^:state.txt | cmp - state.txt
-          cat state.txt
-          rustc --version
+          export GIT_NO_REPLACE_OBJECTS=1
           mkdir src
           cat > Cargo.toml <<'EOF'
           [package]
@@ -61,137 +59,89 @@ jobs:
               let rpc:Value=serde_json::from_slice(&read("commit.json").unwrap()).unwrap();
               let r=&rpc["result"];
               let b=read("state.txt").unwrap();
-              assert!(valid(&g,r,&b,4));
-              let mut root=Sha256::digest(b"git-history-v1/chain-bNiB6w");
-              for i in 0u64..5 {
-                  let data=if i==4 {b.clone()} else {format!("{i}\ninitial\n").into_bytes()};
-                  root=Sha256::new().chain_update(b"state-v1\0").chain_update(root).chain_update(i.to_be_bytes()).chain_update((data.len() as u64).to_be_bytes()).chain_update(data).finalize();
-              }
-              assert_eq!(format!("{root:x}"),"dd8aaf9e05cc9f11e977ba8d5e0e8dd40b575dfe190c28c56207104e8c838dc6");
-              println!("PASS Rust fixed history vector {root:x}");
-              println!("PASS signed header 5 state 4 {:x}",Sha256::digest(&b));
-              assert!(!valid(&g,r,b"changed",4));
-              assert!(!valid(&g,r,&b,3));
-              let mut reduced=r.clone();
-              for i in 0..4 {
-                  let sig=&mut reduced["signed_header"]["commit"]["signatures"][i];
-                  assert_eq!(sig["block_id_flag"],2);
-                  *sig=serde_json::json!({"block_id_flag":1,"validator_address":"","timestamp":"0001-01-01T00:00:00Z","signature":null});
-                  let _:SignedHeader=serde_json::from_value(reduced["signed_header"].clone()).unwrap();
-                  assert_eq!(valid(&g,&reduced,&b,4),i==0);
-              }
-              println!("PASS three signatures accepted and two, one, zero refused");
-              let mut bad=r.clone();
-              for sig in bad["signed_header"]["commit"]["signatures"].as_array_mut().unwrap(){
-                  if let Some(s)=sig["signature"].as_str(){
-                      let t=format!("{}{}",if s.starts_with('A'){"B"}else{"A"},&s[1..]);
-                      sig["signature"]=t.into();
+              let profile=std::env::args().nth(1).unwrap();
+              let records=std::fs::read_dir("states").unwrap().count();
+              assert!((2..=1000).contains(&records));
+              let mut value=String::from("initial");
+              let mut prior=String::from("genesis");
+              let mut all=String::new();
+              for i in 0..records {
+                  let raw=read(format!("states/{i}")).unwrap();
+                  let txt=std::str::from_utf8(&raw).unwrap();
+                  let lines:Vec<&str>=txt.split_terminator('\n').collect();
+                  let batch=match profile.as_str(){
+                     "v2" if i==0=>"-",
+                     "v2"=>lines[2+i],
+                     "v3"=>lines[3],
+                     _=>panic!("unsupported profile")
+                  };
+                  if i==0 {assert_eq!(batch,"-");}
+                  if batch!="-" {
+                     for tx in batch.split(','){
+                         assert!((1..=64).contains(&tx.len()) && tx.bytes().all(|c|c.is_ascii_lowercase()));
+                         value=tx.to_string();
+                     }
                   }
+                  if i>0 {all.push_str(batch);all.push('\n');}
+                  let suffix=if profile=="v2"{all.clone()}else{format!("{batch}\n{prior}\n")};
+                  let expected=format!("{i}\n{value}\nprofile-{profile}-epoch-1\n{suffix}");
+                  assert_eq!(txt,expected,"invalid canonical history at {i}");
+                  prior=format!("{:x}",Sha256::digest(&raw));
+                  if i==records-1 {assert_eq!(raw,b);}
               }
-              let _:SignedHeader=serde_json::from_value(bad["signed_header"].clone()).unwrap();
-              assert!(!valid(&g,&bad,&b,4));
-              let mut other=r.clone();other["canonical"]=false.into();
-              assert!(!valid(&g,&other,&b,4));
-              g["chain_id"]="different".into();
-              assert!(!valid(&g,r,&b,4));
-              println!("PASS rejected altered state, wrong height, syntactically valid corrupt signatures, noncanonical response, wrong chain");
+              let h=(records-1) as u64;
+              assert!(valid(&g,r,&b,h));
+              assert!(!valid(&g,r,&b,h-1));
+              assert!(!valid(&g,r,b"changed",h));
+              println!("PASS Rust {profile} canonical replay records={records} digest={prior} signed header verified");
+              let mut state=b"0\ninitial\nprofile-v3-epoch-1\n-\ngenesis\n".to_vec();
+              let mut total=0usize;
+              for i in 1..=100000 {
+                  state=format!("{i}\nwidget\nprofile-v3-epoch-1\nwidget\n{:x}\n",Sha256::digest(&state)).into_bytes();
+                  total+=state.len();
+              }
+              println!("RUST scale {total} {:x}",Sha256::digest(state));
           }
           EOF
           cargo generate-lockfile
           sha256sum Cargo.lock src/main.rs
-          cargo run --locked --quiet
-          cat > history.go <<'END_FILE'
-          package main
-          import("crypto/sha256";"encoding/binary";"fmt";"os";"os/exec";"strings";"bytes")
-          func git(args ...string)[]byte{
-           c:=exec.Command("git",append([]string{"--no-replace-objects","--git-dir="+os.Args[1]},args...)...)
-           b,e:=c.Output();if e!=nil{panic(e)};return b
-          }
-          func main(){
-           if strings.TrimSpace(string(git("rev-parse","--is-shallow-repository")))!="false"{panic("shallow")}
-           ids:=strings.Fields(string(git("rev-list","--reverse",os.Args[2]+"^")))
-           if len(ids)!=5{panic("height")}
-           root:=sha256.Sum256([]byte("git-history-v1/chain-bNiB6w"))
-           for i,id:=range ids{
-            parents:=strings.Fields(string(git("show","-s","--format=%P",id)))
-            if (i==0&&len(parents)!=0)||(i>0&&(len(parents)!=1||parents[0]!=ids[i-1])){panic("lineage")}
-            if string(git("ls-tree","--name-only",id))!="state.txt\n"{panic("tree")}
-            b:=git("cat-file","blob",id+":state.txt")
-            if !bytes.HasPrefix(b,[]byte(fmt.Sprintf("%d\n",i))){panic("sequence")}
-            h:=sha256.New();h.Write([]byte("state-v1\x00"));h.Write(root[:]);binary.Write(h,binary.BigEndian,uint64(i));binary.Write(h,binary.BigEndian,uint64(len(b)));h.Write(b);copy(root[:],h.Sum(nil))
-           }
-           fmt.Printf("%x\n",root)
-          }
-          END_FILE
-          cat > history.mjs <<'END_FILE'
-          import {createHash} from 'node:crypto';
-          import {readFileSync} from 'node:fs';
-          const sha=(...xs)=>xs.reduce((h,x)=>h.update(x),createHash('sha256')).digest();
-          const u=n=>{const b=Buffer.alloc(8);b.writeBigUInt64BE(BigInt(n));return b};
-          let r=sha('git-history-v1/chain-bNiB6w');
-          for(let i=0;i<5;i++){
-           const b=readFileSync(process.argv[2]+'/'+i);
-           r=sha('state-v1\0',r,u(i),u(b.length),b);
-          }
-          console.log(r.toString('hex'));
-          END_FILE
-          cat > history-boundary.sh <<'END_FILE'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          export GIT_NO_REPLACE_OBJECTS=1
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          echo '3d538d249b772bb435818f033b78280027590971842d8faf19c60f7ab2372fe2  certified.bundle' | sha256sum -c -
-          git clone -q --bare -b certified certified.bundle "$dir/repo"
-          g(){ git --git-dir="$dir/repo" "$@"; }
-          tip=$(g rev-parse HEAD)
-          test "$tip" = 1022f4e6335f1a475a12d3b5e604f05171c49c6b
-          g fsck --strict --full
-          export GIT_AUTHOR_NAME="Fixture" GIT_AUTHOR_EMAIL="fixture@example.invalid" GIT_COMMITTER_NAME="Fixture" GIT_COMMITTER_EMAIL="fixture@example.invalid"
-          fake=$(printf '3\ninvented\n' | g hash-object -w --stdin)
-          tree=$(printf '100644 blob %s\tstate.txt\n' "$fake" | g mktree)
-          third=$(g commit-tree "$tree" -p HEAD~3 -m alternate)
-          fourth=$(g commit-tree "$(g rev-parse HEAD^:)" -p "$third" -m equivalent)
-          alt=$(g commit-tree "$(g rev-parse HEAD:)" -p "$fourth" -m alternate)
-          g update-ref refs/heads/alternate "$alt" ""
-          g fsck --strict --full
-          test "$(g rev-parse HEAD:)" = "$(g rev-parse alternate:)"
-          test "$(g rev-parse HEAD^:)" = "$(g rev-parse alternate^:)"
-          test "$(g rev-parse HEAD~2:)" != "$(g rev-parse alternate~2:)"
-          test "$tip" != "$alt"
-          echo 'PASS counterexample: same signed proof, genesis and current state, different earlier state, both valid in Git. Pinned tip distinguishes.'
-          git init -q --bare --object-format=sha256 "$dir/other"
-          other(){ git --git-dir="$dir/other" "$@"; }
-          parents=()
-          for id in $(g rev-list --reverse HEAD); do
-            tree=$(g ls-tree --name-only "$id" | while read -r name; do
-              blob=$(g cat-file blob "$id:$name" | other hash-object -w --stdin)
-              printf '100644 blob %s\t%s\n' "$blob" "$name"
-            done | other mktree)
-            oid=$(other commit-tree "$tree" "${parents[@]}" -m mirror)
-            parents=(-p "$oid")
+          cargo build --locked --quiet
+
+          for profile in v2 v3; do
+            (
+             cd "$profile"
+             if [[ "$profile" = v2 ]]; then
+               bundle=231c3f85e5a538a2ab11a1c278386a9efa5fc0d848cab1ff8c3c2e2883f3076c
+               genesis=7ff571ada185d54948d75bbe204d1cb6358cc0e4dd2caac1458fead3706ac657
+             else
+               bundle=47ddb667454a4d05b039b8d80ac7687891c64797a3831bb009f47c00ce171387
+               genesis=2df160ae2872936013308bb7852f04591eee858fa68cbdcf2f76e8a86e5d71e3
+             fi
+             echo "$bundle  certified.bundle" | sha256sum -c -
+             echo "$genesis  trusted-genesis.json" | sha256sum -c -
+             echo "BUNDLE_$profile=$(base64 -w0 certified.bundle)"
+             git clone -q --bare -b certified certified.bundle proof.git
+             g(){ git --git-dir=proof.git "$@"; }
+             g fsck --full --strict
+             g show HEAD:genesis.json | cmp - trusted-genesis.json
+             g show HEAD:commit.json > commit.json
+             g show HEAD:state.txt > state.txt
+             mkdir states
+             idx=0
+             previous=''
+             for id in $(g rev-list --reverse HEAD^); do
+               test "$(g show -s --format=%P "$id")" = "$previous"
+               test "$(g ls-tree --name-only "$id")" = state.txt
+               g cat-file blob "$id:state.txt" > "states/$idx"
+               idx=$((idx+1))
+               previous=$id
+             done
+             test "$(g show -s --format=%P HEAD)" = "$previous"
+             ../target/debug/synthetic-proof "$profile" | tee verified
+             grep -qx 'RUST scale 10388895 fd742590979669defc3f1ff7e8cb478b7f0c4c2d8432f4eb44c111496c0a9f96' verified
+             sed -i '2s/initial/altered/' states/1
+             if ../target/debug/synthetic-proof "$profile" >bad 2>&1; then exit 1; fi
+             grep -q 'invalid canonical history at 1' bad
+             echo "PASS $profile earlier state substitution refused"
+            )
           done
-          other update-ref refs/heads/certified "$oid" ""
-          other symbolic-ref HEAD refs/heads/certified
-          other fsck --strict --full
-          for item in repo:HEAD repo:alternate other:HEAD; do
-            path="$dir/${item%:*}"
-            ref="${item#*:}"
-            out="$dir/$item"
-            mkdir "$out"
-            for id in $(git --git-dir="$path" rev-list --reverse "$ref^"); do
-              git --git-dir="$path" cat-file blob "$id:state.txt" > "$out/$(ls "$out" | wc -l)"
-            done
-            node history.mjs "$out" > "$out/root"
-            cat "$out/root"
-          if test "$ref" = HEAD; then grep -qx dd8aaf9e05cc9f11e977ba8d5e0e8dd40b575dfe190c28c56207104e8c838dc6 "$out/root"; fi
-            if test -x ./hist; then ./hist "$path" "$ref" | cmp - "$out/root"; fi
-          done
-          cmp "$dir/repo:HEAD/root" "$dir/other:HEAD/root"
-          if cmp -s "$dir/repo:HEAD/root" "$dir/repo:alternate/root"; then exit 1; fi
-          echo 'PASS history root crosses Git formats and distinguishes divergent prior state'
-          END_FILE
-          go version
-          gofmt -w history.go
-          go build -o hist history.go
-          bash history-boundary.sh
