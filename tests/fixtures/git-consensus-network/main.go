@@ -4,6 +4,9 @@ import (
  "bytes"
  "context"
  "crypto/sha256"
+ "crypto/ed25519"
+ "encoding/base64"
+ "encoding/json"
  "fmt"
  "os"
  "os/exec"
@@ -45,6 +48,7 @@ func parse(b []byte)(state,error){
  s:=state{h,a[1],a[3],a[4]};if !bytes.Equal(s.bytes(),b){return state{},fmt.Errorf("state canonical")};return s,nil
 }
 type App struct {
+ policy Policy
  abci.BaseApplication
  mu sync.Mutex
  repo string
@@ -84,11 +88,80 @@ func (a *App) Info(_ context.Context,_ *abci.RequestInfo)(*abci.ResponseInfo,err
 func (a *App) Query(_ context.Context,_ *abci.RequestQuery)(*abci.ResponseQuery,error){
  a.mu.Lock();defer a.mu.Unlock();s,_,e:=a.current();if e!=nil{return nil,e};return &abci.ResponseQuery{Code:abci.CodeTypeOK,Value:[]byte(s.value),Height:s.height},nil
 }
+type Product struct {
+ Model string `json:"model"`
+ Serial string `json:"serial"`
+ Revision int `json:"revision"`
+ Previous *string `json:"previous"`
+ Condition string `json:"condition"`
+}
+type Envelope struct {
+ Product Product `json:"product"`
+ Signature string `json:"signature"`
+}
+type Policy struct {
+ Publisher string `json:"publisher"`
+ First string `json:"first"`
+}
+func policy(raw []byte)(Policy,error){
+ var p Policy
+ if err:=json.Unmarshal(raw,&p);err!=nil{return p,err}
+ key,e:=hex.DecodeString(p.Publisher);if e!=nil||len(key)!=ed25519.PublicKeySize||len(p.First)!=64||!valid(p.First){return p,fmt.Errorf("policy")}
+ return p,nil
+}
+func (a *App) advance(previous string,tx []byte)(string,error){
+ var z Envelope
+ if len(tx)>2048||json.Unmarshal(tx,&z)!=nil{return "",fmt.Errorf("encoding")}
+ canonical,e:=json.Marshal(z);if e!=nil||!bytes.Equal(tx,canonical){return "",fmt.Errorf("canonical")}
+ p:=z.Product
+ msg,e:=json.Marshal(p);if e!=nil{return "",e}
+ key,e:=hex.DecodeString(a.policy.Publisher);if e!=nil||len(key)!=32{return "",fmt.Errorf("issuer")}
+ sig,e:=base64.StdEncoding.Strict().DecodeString(z.Signature)
+ if e!=nil||base64.StdEncoding.EncodeToString(sig)!=z.Signature||!ed25519.Verify(key,append([]byte("product-v1\x00"),msg...),sig){return "",fmt.Errorf("signature")}
+ if p.Model!="urn:example:gear"||p.Serial!="urn:example:unit:42"{return "",fmt.Errorf("identity")}
+ sum:=sha256.Sum256(append([]byte("release-v1\x00"),tx...))
+ var out strings.Builder
+ for _,b:=range sum {out.WriteByte('a'+(b>>4));out.WriteByte('a'+(b&15))}
+ id:=out.String()
+ switch previous {
+ case "initial":
+  if p.Revision!=1||p.Previous!=nil||p.Condition!="assembled"||id!=a.policy.First{return "",fmt.Errorf("first")}
+ case a.policy.First:
+  if p.Revision!=2||p.Previous==nil||*p.Previous!=previous||p.Condition!="inspected"{return "",fmt.Errorf("successor")}
+ default:return "",fmt.Errorf("closed")
+ }
+ return id,nil
+}
+func (a *App) sequence(prev string,txs [][]byte)([]string,error){
+ ids:=make([]string,0,len(txs))
+ for _,tx:=range txs{
+  next,e:=a.advance(prev,tx);if e!=nil{return nil,e}
+  ids=append(ids,next);prev=next
+ }
+ return ids,nil
+}
 func (a *App) CheckTx(_ context.Context,r *abci.RequestCheckTx)(*abci.ResponseCheckTx,error){
- if !valid(string(r.Tx)){return &abci.ResponseCheckTx{Code:1},nil};return &abci.ResponseCheckTx{Code:abci.CodeTypeOK},nil
+ a.mu.Lock();defer a.mu.Unlock()
+ s,_,e:=a.current();if e!=nil{return nil,e}
+ if _,err:=a.advance(s.value,r.Tx);err!=nil{return &abci.ResponseCheckTx{Code:1,Log:err.Error()},nil}
+ return &abci.ResponseCheckTx{},nil
+}
+func (a *App) PrepareProposal(_ context.Context,r *abci.RequestPrepareProposal)(*abci.ResponsePrepareProposal,error){
+ a.mu.Lock();defer a.mu.Unlock()
+ s,_,e:=a.current();if e!=nil{return nil,e}
+ out:=&abci.ResponsePrepareProposal{}
+ var used int64
+ for _,tx:=range r.Txs{
+  if used+int64(len(tx))>r.MaxTxBytes{continue}
+  next,err:=a.advance(s.value,tx);if err!=nil{continue}
+  out.Txs=append(out.Txs,tx);used+=int64(len(tx));s.value=next
+ }
+ return out,nil
 }
 func (a *App) ProcessProposal(_ context.Context,r *abci.RequestProcessProposal)(*abci.ResponseProcessProposal,error){
- for _,tx:=range r.Txs{if !valid(string(tx)){return &abci.ResponseProcessProposal{Status:abci.ResponseProcessProposal_REJECT},nil}}
+ a.mu.Lock();defer a.mu.Unlock()
+ s,_,e:=a.current();if e!=nil{return nil,e}
+ if _,err:=a.sequence(s.value,r.Txs);err!=nil{return &abci.ResponseProcessProposal{Status:abci.ResponseProcessProposal_REJECT},nil}
  return &abci.ResponseProcessProposal{Status:abci.ResponseProcessProposal_ACCEPT},nil
 }
 func (a *App) FinalizeBlock(_ context.Context,r *abci.RequestFinalizeBlock)(*abci.ResponseFinalizeBlock,error){
@@ -96,9 +169,9 @@ func (a *App) FinalizeBlock(_ context.Context,r *abci.RequestFinalizeBlock)(*abc
  if r.Height!=s.height+1{return nil,fmt.Errorf("unexpected height")}
  if a.pending!=""{return nil,fmt.Errorf("already pending")}
  s.prior=hex.EncodeToString(s.hash());s.height=r.Height;results:=make([]*abci.ExecTxResult,len(r.Txs))
- for i,tx:=range r.Txs{if !valid(string(tx)){return nil,fmt.Errorf("invalid tx")};s.value=string(tx);results[i]=&abci.ExecTxResult{Code:abci.CodeTypeOK}}
- line:="-";if len(r.Txs)>0{line=string(bytes.Join(r.Txs,[]byte(",")))}
- s.events=line
+ ids,e:=a.sequence(s.value,r.Txs);if e!=nil{return nil,e}
+ for i,v:=range ids{s.value=v;results[i]=&abci.ExecTxResult{Code:abci.CodeTypeOK}}
+ s.events="-";if len(ids)>0{s.events=strings.Join(ids,",")}
  p,e:=build(a.repo,c,s);if e!=nil{return nil,e}
  a.pending=p;a.expected=c
  return &abci.ResponseFinalizeBlock{TxResults:results,AppHash:s.hash()},nil
@@ -109,8 +182,9 @@ func (a *App) Commit(_ context.Context,_ *abci.RequestCommit)(*abci.ResponseComm
  a.pending="";a.expected="";return &abci.ResponseCommit{},nil
 }
 
-func (a *App) InitChain(_ context.Context,_ *abci.RequestInitChain)(*abci.ResponseInitChain,error){
+func (a *App) InitChain(_ context.Context,r *abci.RequestInitChain)(*abci.ResponseInitChain,error){
  a.mu.Lock();defer a.mu.Unlock();s,_,e:=a.current();if e!=nil{return nil,e}
+ p,e:=policy(r.AppStateBytes);if e!=nil||p!=a.policy{return nil,fmt.Errorf("genesis policy")}
  return &abci.ResponseInitChain{AppHash:s.hash()},nil
 }
 func verify(genesis,receipt,statefile string)error{
@@ -164,6 +238,7 @@ func run()error{
  case "serve":
   if len(os.Args)!=5{return fmt.Errorf("serve args")}
   a,e:=openRepo(os.Args[2],os.Args[3]);if e!=nil{return e}
+  raw,e:=os.ReadFile(os.Getenv("RELEASE_POLICY"));if e!=nil{return e};a.policy,e=policy(raw);if e!=nil{return e}
   svc,e:=abcisrv.NewServer(os.Args[4],"socket",a);if e!=nil{return e};svc.SetLogger(cmtlog.NewNopLogger())
   if e=svc.Start();e!=nil{return e};ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM);defer stop();<-ctx.Done();return svc.Stop()
  default:return fmt.Errorf("unknown command")
