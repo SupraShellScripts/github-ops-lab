@@ -1,183 +1,108 @@
-name: Rust pinned policy recovery
+name: Synthetic Git cold view controls
 on:
   push:
     branches: ['lab/native-proof-rust-20270101']
     paths: ['.github/workflows/synthetic-proof-rust.yml']
 permissions: {}
 jobs:
-  recovery:
+  view:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - shell: bash
         run: |
           set -euo pipefail
-          cat > policy-replay.sh <<'END'
+          cat > replay.sh <<'END_SCRIPT'
           #!/usr/bin/env bash
-          # Synthetic two-revision policy fixture. Requires Git, jq, Node-free Rust Cargo tooling and initial dependency access.
           set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          printf '%s' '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' | base64 -d > policy.bundle
+          cat > view-gate.sh <<'END'
+          #!/usr/bin/env bash
+          # Strict dedicated cold verifier input, never a writer or live diagnosis tool.
+          set -euo pipefail
+          export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+          unset GIT_DIR GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_REPLACE_REF_BASE GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_CONFIG_COUNT
+          repo=$1
+          pin=$2
+          format=$3
+          ref=refs/heads/certified
+          deny(){ echo "DENY $1"; exit 42; }
+          g(){ git --git-dir="$repo" "$@"; }
+          test "$(g rev-parse --is-bare-repository)" = true || deny bare
+          test "$(g rev-parse --show-object-format)" = "$format" || deny format
+          test ! -e "$repo/info/grafts" || deny graft
+          test ! -e "$repo/objects/info/alternates" || deny alternates
+          test ! -e "$repo/objects/info/http-alternates" || deny alternates
+          test "$(g rev-parse --is-shallow-repository)" = false || deny shallow
+          test -z "$(g for-each-ref --format='%(refname)' refs/replace/)" || deny replacement
+          if g config --local --name-only --list | grep -Ei '^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$' >/dev/null; then deny partial; fi
+          if compgen -G "$repo/objects/pack/*.promisor" >/dev/null; then deny promisor; fi
+          test "$(g for-each-ref --format='%(refname)')" = "$ref" || deny extra-ref
+          test "$(g symbolic-ref HEAD)" = "$ref" || deny head
+          test "$(g rev-parse --verify "$ref")" = "$pin" || deny pin
+          g fsck --full --strict >/dev/null 2>&1 || deny incomplete
+          test "$(g ls-tree --name-only "$pin" | paste -sd,)" = commit.json,genesis.json,public.der,r1.json,r2.json,state.txt || deny proof-tree
+          ids=$(g rev-list --reverse "$pin")
+          previous=""
+          count=0
+          for id in $ids; do
+           parents=$(g cat-file commit "$id" | sed -n '/^$/q; s/^parent //p')
+           test "$parents" = "$previous" || deny parent
+           if test "$id" != "$pin"; then
+             test "$(g ls-tree --name-only "$id")" = state.txt || deny state-tree
+             test "$(g cat-file blob "$id:state.txt" | sed -n '1p')" = "$count" || deny sequence
+             count=$((count+1))
+           fi
+           previous=$id
+          done
+          test "$(g rev-parse "$pin:state.txt")" = "$(g rev-parse "$pin^:state.txt")" || deny state
+          echo "PASS $format states=$count physical-tip=$pin"
+          END
+          cat > view-tests.sh <<'END'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          cd "$d"
-          mkdir v3
-          printf '%s' 'IyB2MiBnaXQgYnVuZGxlCjA1ZjFiZjRkNDU4MTc3MDA2ZGQyNTYxMjNjNDg5MWUzMjUyNjk1ZmQgcmVmcy9oZWFkcy9jZXJ0aWZpZWQKClBBQ0sAAAACAAAAH5YPeJydy0lqBDEMQNG9T6F9IHio8gCh6VXuIcsSZagJlzp0374DuUH+6m2+DmbAlqj4UEtMEqeAeapVbMjkSsw5U6W5No9kThy8KyQrrs5zjCGQOJbsQ+TCrTlfkvfs05QIixh86HIM+O5PfQyGL/nDnZ+4nSt/9v0H195u4OaUcojZWviwvxk6tq2r8r9mc712XVg7AfHQLp0bXIrKcI7jEPMGfDhNwZYOeJydy0sKwjAQgOF9TpG9IHk2ExBx5T0myYQG+pB0KvX2FryB/+rb/NyJZCLlTDWGsnclWpcwKKspGTCRagFw0cegqnhhp4WlN9EanRAt6lxLPgWGkgLwxSk9WHSDxuQF7jyuXT7bwXsneas/POjA+TXRtS1vnFq5S+1DADuAUvKizkRe57kx01+z2D4Lj8Qty42RSXwBnuFHeJYOeJydzk0KwyAQQOG9p3BfKKMmo4FSuuo9Rh2JkD/MpKS3b6E36O5tPnjSmHUhAwDsEXxHARAtGY9uyBxyIh+sMclSF9RGjRfRJSQ3RA88xNID54CRTA8mAnq2mQGTQetI0SHj2vSznnI01rfyiwefNG8TX+vyoqnmuza998FhANCX7wqotM5zFeG/sNrfi4wsNeldSFh9ACvURuiWDnicnYtLCsMgEED3nsJ9oWhGE4VSuuo9xnEkQj7FTEp6+wZ6g77Ve4snjVl3ZHwqJSFjgdCXgaBja11H0RkMNnGwFMmqFzZeRKMDyNZHiql4BnBnAGUwOeUQDPU2xRLIKdxlXJt+1kP2xvpWfvLgA+fXxNe6vHGq+a6tH4YAfTBGX8yJonWeqwj/Navts8jIUklvgsLqCxpkSBGWDnicnctNCsIwEEDhfU6RvSDNtGkmIOLKe0zSGRroH+lU6u0VvIFv9W2eVmZLHrJkgRyABH3r2MeImHLsUgohNC2RgEOzUeVFbddJzwKDMENKkLJ4gZgcckiUQ8TeI7gODR06rtU+y6lHZXuTHx580rxNfC3Li6Yy3K3zIWDbY9PYS/PN5HWeiyr/NZv9vejIWrLdlZTNBzk9SD6WDnicnYtLCsIwEED3OUX2gkw6zacg4sp7TJIJDfQj6VTq7S14Ax88eJsnjVkPPXUR+tOUMhkPCJFcGGwmSBCDT6YgUFAvaryILhENIRb20SBFzOSyQ0rB+dJztiVSZ00XFO0yrk0/6yF7Y30rv3jwQfNr4mtd3jTVfNfGeh/QBQB9gROV1nmuIvzXrLbPIiNLTXoTElZfC4BIH5YOeJydy00KwyAQBeC9p3BfKGqiE6GUrnqPyTgSIT/FTEp6+wq9Qd/i8Rbvk8qsvR1zhlbguj5TsAgxOkAfHQY2SB6cJ5/VCyuvoh2nZDowo+nblyKlnILtMaRubJbTYEyg5BUeMm1VP8spR2V9y7/x4BOX18zXsr5xLumurQcYutCcvpgWRduyFBH+C6v9s8rEUkjvgsLqC9/HR+CWDnicnYtLCsMgEED3nsJ9oTg66gRK6ar3MGYkQj7FTEp6+wZ6g77VW7wnjVmHYLCQNxAhIQZihx13ZFwKOQcA9v5MIKtXaryIdiVYoOh7YCKKaG2HWFIMZcA+FwJkb2wPKu0yrk0/6yF7Y30rP3nwkebXxNe6vNNUh7sGHyO5QMboizlReZ3nKsJ/zWr7LDKy1Kw3ScLqC091RcDlA4AceJx7xriNUbekKDVVIck81cAsJTnNIi3FzMjMzMw4xcTYwMzAyMwwxTzZ0Ngo0SzVMMnYwHJibCcAtIcPnKAOeJwzNDAwMzFRSM7Pzc0s0csqzs9j+H3QUGBJ6HKDxaIbj1daqK36fl/B1RCiLD01L7U4sxiiTpLjXobPqbtfjq+d9/ZPzgUzqSlrZ0HVFZQm5WQm66WkFjG0eSmUdb1JMuYTnn08LeBje1gC626oqiJDiEELUrfc85q3fqOXQyhz8oHfQtkbBethSowgSloVvi/NeH7zs/nRuBtPkt9W1U0/+weqpLgksSRVr6SihCFI5A6rRvXy3LPBD69ISMpbGSaqBQAAGHVZ7bSNAXictVVpbxpJFPwv8zVO3MfrCykf+iS+L2zHrFbWGMYwGAZ2ZsDYkf/7PhzbG0XRypF2JYSaobv61auqN9+ySTOv6sUg62TsE8m2snKYdT7SrawumuW0zTrfsqYcVcXwelzkw6LePPhntSrqppxXm+XNdD64QxRKs6etbDDOy+p6g/V9+XHf7aXFCPHHRTkaI26m8UdbzorNzYSpj4Tip0dNR5AOk5+YUkRKKaCP+6Z5014/3/CMiSXkzRgPJpcoNdpS4wRw7nlygFhBRys4I4FLZgILyQbCE7XSgw+RshREtCxKg9CLvG6bDWQ7b/Np1kHqL+CEEw4xAE9BSQc+CquNSTISbjmnUnmLj6NQViQltLBWRm6T0YlLwjlkT08vlQ/ms1nZXr/gKiUsCKQXPedOg5TGBB65pDJRz6lBjKSVJ2C8JEIFYKBFoiYJIb3fiDTM2/wVLnJHPADDez31FPC4S+CxVJmcYcCUjUAjSDDOcPAWjDCGOqUFc1oIhFvl0xIh53XzCkq5ApMASxVEJmSkfFTWOpOcCI5b0KAtZzKl4ISKlISEfBA4EUuSighaFev2+n9BHsyrpqia5RsmAU2QkVcheKZ5UsphDwwNimNnghXa85C0Nd55LRUQEbRTiQdrg2UsIWa+WLyi4S7U0xkShNcQNdiNd6KKiTOfqEigpcb+ReaBpgg6+ih1ItJYrQ0zr379nqC3ItEcQJzxKTmurNHGWwEQpUMliGVeaUNoQAdzrrhWUgtKLSeSKpss/oOwxaocFtWg+A+lX9Tzxbwp6ut8OMSCmw3/qLHfngvUwbvgk4nRO068dcoDWh79SdC3zzl/dvb3ofBDruv5ssKckq3sF6FFhZAiILxHoojJHSWaSUDDR/SAlaCYA4XyOOSBY8BQ7D0QkjARSv9raGlkxCjtpBFcCZVYEthehjai0jEuAVSQSmvNhSXeKIat4zFaGlyQmN3n0G4mXt4usR9Z549vbxyub6f5KOuwHwLzQ9u4AKNwsITAvKdUIw8UWCrj8AtFt5So4IN8GXtNm88Wv5x96pNC0QnTzGxm31sxuHl0vrNX+7WB/t72/eB+omEyXF61zN4f9UR327HpuvjwcNn4/Oqcw1E4t4vjw4uCjYYHNw8ng9X+JMb1SpB6+yat7dGouP0w8/bzZ5TyvTSlCSlRzKm1mCnLhVdWUkt1Eg5L1pF79DJl76EpFGBiKP+Z5u3j5bo8LffSgViNb/qzk9tF6K9Xj+NBqk/SgpFhs+5ddWtxsXumlu1Oe7X6Olp9Xex2lWxhvfT2cV3crsNdd93n8uSgedg5sie/RdOIjYJMGpw+MmKgInEMExlMcMTgVIj4KmE2vE9NwCNU/kyTiW6/vLs77I3vuys7nZ+fnj3U8YLcqOke659Vutid+3tzKZt12x3f7Gg5ILuTg+WR3Ker8vHqiHep5PIymkPg1EO4Yo37TZrvzfr7TMuV4exnmgeT7amgH8TjafgrXg5n6ezL8eqiGFUDtV0eTvMrs9/rAddH99Vkmx3fb8/C5TFUde/g5HLSXQX35eGiTXsz9vjgT+7cBSU70j2b9s9NWAd5Na/KwWYMtPWyeHr6GxSRdXK3bnictVVrb5tIFP2eXxHxtU07D14TaT/wdNO4SRq7zSZVhQZmBsa8JoCdZKv89wXsNXG1UqVIQQjBveeeOecOXH4dHR9rKa94K9uokyXXTo81BJB1AmB/LiE5NcAp1D9YANnI1KF9p70fapKMyiqSbMCP9ydz9zxU6TYrK9lJWkQZl2nWDRiwK6urllftuo0UbWjZ9qlffbzPxEWd5PvHPlDSxyh+6ng7Suo1AUDMkWWfTumYPIHaGH3eJjW+kYxXCf+djaY8qtZlNC41VkIwHIekA4qtG9rJuhoxFrLBdByC9wIh0G3DMg+FbGghGe3q5qUStY6jnD9F3ZMaS3/sEoNwhgwDEm0X+XlIxpt2K2lPRZXa9vYASONEvkRt6o5H/LHr+97XtxGvaFzwg73Z1h/tOCbdk75pTcYa3o6eSWAHxPCwYTvYc30vJEHguRh4jmt5uunqTkiAa+tTy3beX6jrg0MjBrpeIONNKavu49U6PudPwa4d7ydsr2w9ghsXi+WqcpffzzdCNbd5gg0Ufq6v/sEF+9p+u1rnLCuthQq//vVfP58nHfUDb8Ztm7RVdPv2VzXjhx39P+8m8cMQYkd3HOyHDjY8yzGhA+3QcPsvxQ6whzwLorfwPpeF6D4uwDJF3r2T3D+satNm8+uHZDE7m6l5RUBehu+A4skrvMM/eseGTizfCHwfeR6EtuuYjqGbFnH7Sxi6DgSW7/nmW3iHBM8uPt3dsO6GrGUNyK20/dy9/Hx9eX+TOddnF4+Jw+fhrK5f4R390TsxBr/IJKEFzIAQMwAuMiD0ie8CovdfhO75yPHfwvu32wXZzLA4C95d/i0WV7W0Lj6t0Be9cW/v0lIkl/7yHCqP5V9e4R1PU+DnOAX66RJltM0GgLaPtB3tpsk6uCtkm22ZBbKJbiKkY6v/U9CY2nS4AViIWFhEmDGGnFl2j9KxnUBuMYaAKRIiEgYR3QnThGzacTKVBSuyoirztOblKi5WSrA6i5Myr3KaF2VZM6FoXLM0VikVaSHUiqlCJFyqsizEYOn56PnoX8/Wx+e8AnicM9AyYGVj1k4tYFZk+NTppuRcIrF6xXLHBvvf3+dnG76t6HSxOPj8rkL+yT8XtQBOChLUsw54nF3My26CQBSA4Xc5W0nESxOdhI0IFgSTXha0u5E54rTDGZyLNBrfvejS5Z8v+a/QGS187YBdodUCFTDwhhj+8bZTyBrkBgKwaCR/Nk/Ssfl0YINnaaUmYJNgOA6lvQVGXqkAak1CuocCtxbbvUIBt2EqG+LOG7x/sQhTIkr7U15iJgu7cli7pZBFEu9+FpfRV7kLP5zxR5W9lS/78XqWq+nn9thmvMrFOE6/T4ffWZYn9n2VvG6qpo77KILbPzcmTbOxEnicXY7LasMwFET/RVsHHEIIqSCLOqkLIaQ1tEnbnR7Xsmy9LEutTMi/V3TZ5XCGM3NDzlseWUD4hrTloBBG0RsMiWinAAsgHi3QBF6S/ywaGfB6lbGHbzlJaxBeLbIxJxun3NaKq04ZPQgLuqeqdy23HWV6MAMZlM6LrSPUckGdIK1Qreu5Uy0D6bRWbVYza7gMf24kzeSABeDoni9JYUiIHjIo32dj4fBUscTXx+ROr6lID1c4Lbcm7Mdx/8Lmo6Zd/diE5vm6/NwUH+nyVup6+qKlKi59Hbum2p6b+VxRV4zVpjj87Hbo/gsXPWZtuA14nKXMwRHEIAgAwH96yQONI5YjIFGiwbnH1X9F3Baw+aDXxJxVdn+N9Hafw1hkT1Xi5dbWqJ0eIrftffmuU3yYtulyP+PYH9cx2/mNZ9vO/YT/T+BSYiw1YE018hWREbIoQgqqBZKUEqKGjJmyYkVNcjUUJiFSgOMHylhND6UCeJwzNDAwMzFRKC5JLEnVK6koYQgSucOqUb0892zwwysSkvJWholqAQDf6gxkpQJ4nDM0MDAzMVEoLkksSdUrqShhOCs5dX14Xp/Rl3vHLlh7utzhyNpRBgD7zQ9auQl4nAXBSxLDIAgA0L13cSbGb46DAiYRKtNFz9/3ilNBueWja27St8trjPvuQ9dnwRLVjWzQN85uE3gK24smPOgxVWFn382PkP9FT7bH7YPzrrbQShoc6Yg9HBVHyHSeiA2hVcgx9SNUaKFcrVyJGHO4MjH0IyZo4P60jzKgpQJ4nDM0MDAzMVEoLkksSdUrqShhUHia6apYvEc4x3RlaPg8E6eftt2pAOCyDUW5CXicDcdBEsMgCADAu39xJtKiyXNUwCRCZHro+9u9LQZT0lMfm2Ox3U1vF1pn6zafWaeaLRKvbdFoPqoMFb/JVTpfbqYS/LPkUo7fV2Rf/YwpxFCON+4lHYUaJE4IOwBtwthxY4H8f6GaChFixtIYW98Ya+47UEYIP6KGMkalAnicMzQwMDMxUSguSSxJ1SupKGFYdkD/4b0MZV5VDuVVn69HT1Bee7oDAPEqDr24DXicpczBEYQgDADAv704gyKC5SQkQSWRzD2u/rOH++/sNpmSnvpYb4PtRr1daJxYrT8dupoNEgcc1NAbSFPxm1yl8uVmKpN/hlzK8zfO7KOe8/L/KXUPUDhHWiGlWNKRdgTJjIvEEOJWa4p7iaUAlkyyQhYuGHh78crH9AMAPU0DpQJ4nDM0MDAzMVEoLkksSdUrqShh2FBaK7PHpD/XTumEhOzhq3sFNtzYAQDqhg6rsAZ4nAXBYQqAIAwG0P+7i7A5Z3Uc+9xIkIqIzt97SuMc72iT7ueKMT19mvy+cCShROgq0mEB27kyW5QA1xZQr4rVNzQvuyF65gW8xCZFqmb10rIY/ZcPG9elAnicMzQwMDMxUSguSSxJ1SupKGHQfPdSdnn3X8Ek5u/uYgzZtQnZU54CAPBkDkGwBnicBcFhCsMwCAbQ/94lEGOM9Thfo2GBspYxdv6912i/93fjoudzr31l+UnJ556vwlSItacM6HTuiio4Y9W5umFItMP4tAnxtGYdyohR3TUOtYB6TfoDbCkbMaUCeJwzNDAwMzFRKC5JLEnVK6koYbhUNLtz34vzIj87Ba9MkuU/qRvPGQkABOUOzLAGeJwNx1EKgCAMAND/3UXYdDqvY3MjQVIiOn+9v0cwrvGMNmHfy8e08KZge+kZCAIUlN45FlSrQmzRozVGz3poT6ikJQubsghR/s9O2fWIQpIEK3xvMxrspQJ4nDM0MDAzMVEoLkksSdUrqShhOJLYzOtzyqfgW/dVjvmTa5ZkzxNxBwD0zQ6atwJ4nDPgyszLLMlMzOEqKMpPy8xJ1S0z1k0tyE/O0DXk0uVKT81LLc4s5gIABXQMyctLpXcEs8/2H7bzgF8jEyd4SQlP' | base64 -d > v3/certified.bundle
-          export GIT_NO_REPLACE_OBJECTS=1
-          mkdir src
-          cat > Cargo.toml <<'EOF'
-          [package]
-          name="synthetic-proof"
-          version="0.1.0"
-          edition="2021"
-          [dependencies]
-          base64="=0.22.1"
-          ed25519-dalek="=2.2.0"
-          tendermint="=0.40.4"
-          tendermint-light-client-verifier="=0.40.4"
-          serde_json="=1.0.145"
-          sha2="=0.10.9"
-          EOF
-          cat > src/main.rs <<'EOF'
-          use std::fs::read;
-          use serde_json::Value;
-          use tendermint::{block::signed_header::SignedHeader,validator::Set};
-          use tendermint_light_client_verifier::{ProdVerifier,Verdict,types::UntrustedBlockState};
-          use sha2::{Sha256,Digest};
-          fn valid(g:&Value,r:&Value,bytes:&[u8],height:u64)->bool {
-              if r["canonical"] != true {return false}
-              let Ok(h)=serde_json::from_value::<SignedHeader>(r["signed_header"].clone()) else{return false};
-              let set=Set::without_proposer(serde_json::from_value(g["validators"].clone()).unwrap());
-              if g["chain_id"]!=h.header.chain_id.as_str() || h.header.height.value()!=height+1 ||
-                 h.header.app_hash.as_bytes()!=&Sha256::digest(bytes)[..] {return false}
-              let b=UntrustedBlockState{signed_header:&h,validators:&set,next_validators:Some(&set)};
-              let v=ProdVerifier::default();
-              matches!(v.verify_validator_sets(&b),Verdict::Success) && matches!(v.verify_commit(&b),Verdict::Success)
-          }
-          fn main(){
-              let g:Value=serde_json::from_slice(&read("trusted-genesis.json").unwrap()).unwrap();
-              let rpc:Value=serde_json::from_slice(&read("commit.json").unwrap()).unwrap();
-              let r=&rpc["result"];
-              let b=read("state.txt").unwrap();
-              let profile=std::env::args().nth(1).unwrap();
-              let records=std::fs::read_dir("states").unwrap().count();
-              assert!((2..=1000).contains(&records));
-              let mut value=String::from("initial");
-              let mut prior=String::from("genesis");
-              let mut ordered=Vec::new();
-              let mut all=String::new();
-              for i in 0..records {
-                  let raw=read(format!("states/{i}")).unwrap();
-                  let txt=std::str::from_utf8(&raw).unwrap();
-                  let lines:Vec<&str>=txt.split_terminator('\n').collect();
-                  let batch=match profile.as_str(){
-                     "v2" if i==0=>"-",
-                     "v2"=>lines[2+i],
-                     "v3"=>lines[3],
-                     _=>panic!("unsupported profile")
-                  };
-                  if i==0 {assert_eq!(batch,"-");}
-                  if batch!="-" {
-                     for tx in batch.split(','){
-                         assert!((1..=64).contains(&tx.len()) && tx.bytes().all(|c|c.is_ascii_lowercase()));
-                         ordered.push(tx.to_string());value=tx.to_string();
-                     }
-                  }
-                  if i>0 {all.push_str(batch);all.push('\n');}
-                  let suffix=if profile=="v2"{all.clone()}else{format!("{batch}\n{prior}\n")};
-                  let expected=format!("{i}\n{value}\nprofile-{profile}-epoch-1\n{suffix}");
-                  assert_eq!(txt,expected,"invalid canonical history at {i}");
-                  prior=format!("{:x}",Sha256::digest(&raw));
-                  if i==records-1 {assert_eq!(raw,b);}
-              }
-              let h=(records-1) as u64;
-              assert!(valid(&g,r,&b,h));
-              assert!(!valid(&g,r,&b,h-1));
-              assert!(!valid(&g,r,b"changed",h));
-              println!("PASS Rust {profile} canonical replay records={records} digest={prior} signed header verified");
-              use base64::{Engine as _,engine::general_purpose::STANDARD};
-              use ed25519_dalek::{Signature,VerifyingKey};
-              let der=read("public.der").unwrap();
-              assert_eq!(der.len(),44);
-              assert_eq!(&der[..12],&[48,42,48,5,6,3,43,101,112,3,33,0]);
-              let key=VerifyingKey::from_bytes(der[12..].try_into().unwrap()).unwrap();
-              let mut prev="null".to_owned();
-              assert_eq!(ordered.len(),2);
-              let expected_issuer=der[12..].iter().map(|x|format!("{x:02x}")).collect::<String>();
-              assert_eq!(g["app_state"]["publisher"],expected_issuer,"wrong policy issuer");
-              assert_eq!(g["app_state"]["first"],ordered[0],"wrong policy anchor");
-              println!("PASS policy binds publisher and initial release");
-              for (i,condition) in ["assembled","inspected"].iter().enumerate(){
-                  let rev=i+1;
-                  let raw=read(format!("r{rev}.json")).unwrap();
-                  let doc:Value=serde_json::from_slice(&raw).unwrap();
-                  let product=format!("{{\"model\":\"urn:example:gear\",\"serial\":\"urn:example:unit:42\",\"revision\":{rev},\"previous\":{prev},\"condition\":\"{condition}\"}}");
-                  let sig=doc["signature"].as_str().unwrap();
-                  let canonical=format!("{{\"product\":{product},\"signature\":\"{sig}\"}}");
-                  assert_eq!(canonical.as_bytes(),raw.as_slice(),"product fields or encoding");
-                  let signature=Signature::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
-                  key.verify_strict(format!("product-v1\0{product}").as_bytes(),&signature).unwrap();
-                  let hash=Sha256::new().chain_update(b"release-v1\0").chain_update(&raw).finalize();
-                  let tx:String=hash.iter().flat_map(|x|[char::from(b'a'+(x>>4)),char::from(b'a'+(x&15))]).collect();
-                  assert_eq!(ordered[i],tx);
-                  prev=format!("\"{tx}\"");
-              }
-              println!("PASS Rust verifies Ed25519 product releases, typed revision predecessor and both ordered ledger digests");
-          }
-          EOF
-          cargo generate-lockfile
-          sha256sum Cargo.lock src/main.rs
-          echo '7fdd0ea8dd4089dc1c4f72e89118190842aaa235a1ff88cce0b99fe9a67fef76  Cargo.lock' | sha256sum -c -
-          cargo build --locked --quiet
-          
-          for profile in v3; do
-            (
-             cd "$profile"
-             bundle=f29db54c1bcfa25d4e6f9f2861a092d571c8a985429a242c2c936712cd3f24d8
-             genesis=4b733ccadb82b55aae6a407d4376a4f7bc9221fc950bd5caa0f02f330588dfa4
-             echo "$bundle  certified.bundle" | sha256sum -c -
-          
-          
-             git clone -q --bare -b certified certified.bundle proof.git
-             g(){ git --git-dir=proof.git "$@"; }
-             g fsck --full --strict
-             g show HEAD:genesis.json > trusted-genesis.json
-             echo "$genesis  trusted-genesis.json" | sha256sum -c -
-             g show HEAD:commit.json > commit.json
-             g show HEAD:state.txt > state.txt
-             for item in public.der r1.json r2.json; do g show "HEAD:$item" > "$item"; done
-             echo "d32988165f3c5f7c0a928d1e57abf3ec30159f82518874b1189aac98c6633495  public.der" | sha256sum -c -
-          
-             mkdir states
-             idx=0
-             previous=''
-             for id in $(g rev-list --reverse HEAD^); do
-               test "$(g show -s --format=%P "$id")" = "$previous"
-               test "$(g ls-tree --name-only "$id")" = state.txt
-               g cat-file blob "$id:state.txt" > "states/$idx"
-               idx=$((idx+1))
-               previous=$id
-             done
-             test "$(g show -s --format=%P HEAD)" = "$previous"
-             ../target/debug/synthetic-proof "$profile" | tee verified
-             cp trusted-genesis.json saved
-             for field in publisher first; do
-               jq --arg field "$field" '.app_state[$field]="different"' saved >trusted-genesis.json
-               if ../target/debug/synthetic-proof v3 > policy-error 2>&1; then exit 1; fi
-               grep -q 'wrong policy' policy-error
-               echo "PASS incorrect genesis $field rejected after header verification"
-             done
-             mv saved trusted-genesis.json
-             cp r2.json original
-             cp r1.json r2.json
-             if ../target/debug/synthetic-proof v3 > stale 2>&1; then exit 1; fi
-             grep -q 'product fields or encoding' stale
-             echo "PASS previous signed revision refused as current"
-             mv original r2.json
-             sed -i '2s/initial/altered/' states/1
-             if ../target/debug/synthetic-proof "$profile" >bad 2>&1; then exit 1; fi
-             grep -q 'invalid canonical history at 1' bad
-             echo "PASS $profile earlier state substitution refused"
-            )
+          echo 'f29db54c1bcfa25d4e6f9f2861a092d571c8a985429a242c2c936712cd3f24d8  policy.bundle' | sha256sum -c -
+          git clone -q --bare -b certified policy.bundle "$d/sha1"
+          test "$(git --git-dir="$d/sha1" rev-parse HEAD)" = 05f1bf4d458177006dd256123c4891e3252695fd
+          git init -q --bare --object-format=sha256 "$d/sha256"
+          git --git-dir="$d/sha1" fast-export refs/heads/certified | git --git-dir="$d/sha256" fast-import --quiet
+          git --git-dir="$d/sha256" symbolic-ref HEAD refs/heads/certified
+          for n in commit.json genesis.json public.der r1.json r2.json state.txt; do cmp <(git --git-dir="$d/sha1" show HEAD:$n) <(git --git-dir="$d/sha256" show HEAD:$n); done
+          for fmt in sha1 sha256; do
+           src="$d/$fmt"
+           tip=$(git --git-dir="$src" rev-parse HEAD)
+           bash view-gate.sh "$src" "$tip" "$fmt"
+           for caseName in shallow graft replacement partial promisor alternates extra-ref pin incomplete; do
+            repo="$d/$fmt-$caseName"
+            git clone -q --bare --no-local "$src" "$repo"
+            g(){ git --git-dir="$repo" "$@"; }
+            case "$caseName" in
+             shallow) g rev-parse HEAD~3 > "$repo/shallow";;
+             graft) g rev-parse HEAD~3 > "$repo/info/grafts";;
+             replacement) g update-ref "refs/replace/$(g rev-parse HEAD~2)" "$(g rev-parse HEAD~3)";;
+             partial) g config remote.origin.promisor true;;
+             promisor) touch "$repo/objects/pack/synthetic.promisor";;
+             alternates) echo "$src/objects" > "$repo/objects/info/alternates";;
+             extra-ref) g update-ref refs/heads/unrelated HEAD^;;
+             pin) g update-ref refs/heads/certified HEAD^;;
+             incomplete) rm "$repo"/objects/pack/*.pack;;
+            esac
+            rc=0; bash view-gate.sh "$repo" "$tip" "$fmt" > "$d/result" 2>"$d/err" || rc=$?
+            if test "$rc" != 42 || ! grep -Fxq "DENY $caseName" "$d/result"; then cat "$d/result" "$d/err"; echo "FAIL $caseName status=$rc";exit 1;fi
+            echo "PASS $fmt $caseName refused"
+           done
           done
           END
-          echo 'b66880d11d8ed7009139ba1887f389316ef1272c75530f35e76581b7e9ccc11c  policy-replay.sh' | sha256sum -c -
-          bash policy-replay.sh
+          sha256sum view-*.sh
+          bash view-tests.sh
+          END_SCRIPT
+          sha256sum replay.sh
+          bash replay.sh | tee checks
+          test "$(grep -c '^PASS .* refused' checks)" = 18
+          test "$(grep -c '^PASS .* states=8' checks)" = 2
