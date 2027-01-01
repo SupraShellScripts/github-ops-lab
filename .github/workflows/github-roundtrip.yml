@@ -1,0 +1,32 @@
+name: GitHub synthetic product transport
+on:
+  push:
+    branches: ['rdte/stock-forge-roundtrip-20270101']
+    paths: ['.github/workflows/github-roundtrip.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: fixture
+          ref: rdte/public-certificate-fixture-20270101
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git --version
+          test "$(git -C fixture rev-parse HEAD)" = 917cdbb90e5c263b4c0ef51c678c1ddac10c8909
+          test "$(git -C fixture rev-parse HEAD:product)" = ad7c923b967f643a84bbf038c196888cbc5bd2ac
+          echo 'f29db54c1bcfa25d4e6f9f2861a092d571c8a985429a242c2c936712cd3f24d8  fixture/certified.bundle' | sha256sum -c -
+          git clone -q --bare -b certified fixture/certified.bundle cold.git
+          git --git-dir=cold.git fsck --full --strict
+          test "$(git --git-dir=cold.git rev-parse HEAD)" = 05f1bf4d458177006dd256123c4891e3252695fd
+          test "$(git --git-dir=cold.git rev-list --count HEAD)" = 9
+          for f in commit.json genesis.json public.der r1.json r2.json state.txt; do git --git-dir=cold.git show "HEAD:$f" | cmp - "fixture/product/$f"; done
+          echo "PASS GitHub Git Data API to stock checkout exact product tree, six blobs and nested bundle history"
+          echo "CONTROL carrier HEAD differs from certified ledger HEAD"
