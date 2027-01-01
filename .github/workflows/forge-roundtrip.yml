@@ -210,9 +210,15 @@ jobs:
           grep 'remote rejected' why
           collab --data '{"title":"restore","base":"restricted","head":"development"}' "$api/$restapi/pulls" >pr2
           id=$(jq -er .number pr2)
-          for i in {1..15}; do if collab "$api/$restapi/pulls/$id" | jq -e '.mergeable==true'; then break; fi; sleep 1; done
-          collab "$api/$restapi/pulls/$id" | jq -e '.mergeable==true'
+          stable=0
+          for i in {1..20}; do
+           sleep 1
+           if collab "$api/$restapi/pulls/$id" | jq -e '.mergeable==true'; then stable=$((stable+1)); else stable=0; fi
+           if test "$stable" = 3; then break; fi
+          done
+          test "$stable" = 3
           code=$(curl -sS --user "participant:$second" -H 'Content-Type: application/json' --data '{"Do":"merge"}' "$api/$restapi/pulls/$id/merge" -o merged -w '%{http_code}')
+          echo "OBSERVED $vendor restore merge status $code"
           test "$code" = 405
           git clone -q --bare --single-branch --no-tags -b restricted "$restored" confirmed
           test "$(git -C confirmed rev-parse HEAD)" = "$(git -C original rev-parse HEAD)"
