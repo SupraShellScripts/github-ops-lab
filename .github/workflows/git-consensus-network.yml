@@ -2,7 +2,7 @@ name: Native Git consensus application network
 on:
   push:
     branches:
-      - rdte/product-validation-20270101
+      - rdte/validator-recovery-20270101
     paths:
       - 'tests/fixtures/git-consensus-network/**'
       - '.github/workflows/git-consensus-network.yml'
@@ -63,6 +63,7 @@ jobs:
           for i in 1 2 3; do cmp "$root/network/node0/config/genesis.json" "$root/network/node$i/config/genesis.json"; done
           cp "$root/network/node0/config/genesis.json" "$root/trusted.genesis.json"
           sha256sum "$root/trusted.genesis.json"
+          genpin=$(sha256sum "$root/trusted.genesis.json"|cut -d' ' -f1)
           start(){
            local i=$1 j peers=''
            for j in 0 1 2 3; do if test "$i" != "$j"; then peers="${peers:+$peers,}${ids[$j]}@127.0.0.1:$((26660+j))"; fi; done
@@ -91,6 +92,66 @@ jobs:
             printf '%s' "$result" | jq -e --arg reason "$why" '.error==null and .result.code==1 and .result.log==$reason' >/dev/null || { echo "$name unexpected $result"; return 1; }
             echo "PASS live admission refused $name at $why"
           }
+          recover(){
+           local i="$1" repo="$root/state$1.git" fmt="${formats[$1]}" port="tcp://127.0.0.1:$((26860+$1))" target old oldH bad tree parent fkey
+           kill "${pids[$i]}"; wait "${pids[$i]}" || true; unset 'pids[i]'
+           kill "${apps[$i]}"; wait "${apps[$i]}" || true; unset 'apps[i]'
+           git --git-dir="$repo" gc --prune=now
+           git clone -q --bare --no-local "$repo" "$repo.restore"
+           mv "$repo" "$repo.original"
+           mv "$repo.restore" "$repo"
+           rg(){ git --git-dir="$repo" "$@"; }
+           rg fsck --full --strict
+           export TRUSTED_GENESIS="$root/trusted.genesis.json"
+           export GENESIS_SHA256="$genpin"
+           export CHECKPOINT_STATE="$root/pin$i.state" CHECKPOINT_PROOF="$root/pin$i.json"
+           rg show HEAD:state.txt > "$CHECKPOINT_STATE"
+           export PIN_HEIGHT=$(head -1 "$CHECKPOINT_STATE")
+           export PIN_TIP=$(rg rev-parse HEAD)
+           export PIN_DIGEST=$(sha256sum "$CHECKPOINT_STATE"|cut -d' ' -f1)
+           wait_height 0 "$((PIN_HEIGHT+2))"
+           rpc 0 "commit?height=$((PIN_HEIGHT+1))" > "$CHECKPOINT_PROOF"
+           "$root/app" audit "$repo" "$fmt" "$port"
+           refuse(){
+            local exp="$1"; shift
+            if timeout 5 "$@" >"$root/denial" 2>&1; then echo "unexpected success: $exp"; return 1; fi
+            grep -qF "$exp" "$root/denial" || { cat "$root/denial"; return 1; }
+            echo "PASS $fmt startup denial: $exp"
+           }
+           local cmd=("$root/app" audit "$repo" "$fmt" "$port")
+           refuse "existing state requires restart" "$root/app" serve "$repo" "$fmt" "$port"
+           refuse "recovery requires existing state" "$root/app" restart "$repo.missing" "$fmt" "$port"
+           test ! -e "$repo.missing"
+           refuse "untrusted genesis" env GENESIS_SHA256=x "${cmd[@]}"
+           jq '.publisher=("a"*64)' "$RELEASE_POLICY" > "$root/other-policy"
+           refuse "restart policy mismatch" env RELEASE_POLICY="$root/other-policy" "${cmd[@]}"
+           refuse "digest pin refused" env PIN_DIGEST=x "${cmd[@]}"
+           refuse "physical pin refused" env PIN_TIP=x "${cmd[@]}"
+           old=$(rg rev-parse HEAD^)
+           rg show "$old:state.txt" > "$root/old-state"
+           oldH=$(head -1 "$root/old-state")
+           rpc 0 "commit?height=$((oldH+1))" > "$root/old-proof"
+           "$root/app" verify "$TRUSTED_GENESIS" "$root/old-proof" "$root/old-state"
+           refuse "restart proof refused" env CHECKPOINT_PROOF="$root/old-proof" "${cmd[@]}"
+           rg update-ref refs/heads/state "$old" "$PIN_TIP"
+           refuse "height pin refused" env CHECKPOINT_STATE="$root/old-state" CHECKPOINT_PROOF="$root/old-proof" "${cmd[@]}"
+           rg update-ref refs/heads/state "$PIN_TIP" "$old"
+           tree=$(rg rev-parse "$PIN_TIP:")
+           parent=$(rg rev-parse "$PIN_TIP^^")
+           bad=$(rg commit-tree "$tree" -p "$parent" -m 'missing predecessor')
+           rg update-ref refs/heads/state "$bad" "$PIN_TIP"
+           refuse "depth" env PIN_TIP="$bad" "${cmd[@]}"
+           rg update-ref refs/heads/state "$PIN_TIP" "$bad"
+           target=$(( $(height 0)+3 ))
+           "$root/app" restart "$repo" "$fmt" "$port" >"$root/app$i.log" 2>&1 &
+           apps[$i]=$!
+           sleep 1
+           start "$i"
+           wait_height "$i" "$target"
+           grep -F 'PASS verified restart' "$root/app$i.log"
+           test "$(rpc "$i" 'abci_query?data=0x6b'|jq -er '.result.response.value')" = "$(base64 -w0 "$root/id1")"
+           echo "PASS $fmt cold application restart from $PIN_HEIGHT rejoined at $(height "$i") with original consensus store"
+          }
           deny foreign signature
           deny identity identity
           deny duplicate canonical
@@ -98,6 +159,8 @@ jobs:
           deny condition first
           for v in 1 2; do
           if test "$v" = 2; then
+            recover 2
+            recover 3
             deny wrongparent successor
             deny skip successor
             deny regress successor
