@@ -1,0 +1,28 @@
+name: Native Git object and ref portability
+on:
+  push:
+    branches:
+      - rdte/native-git-object-ref-20270101
+    paths:
+      - 'tests/fixtures/native-git-object-ref/**'
+      - '.github/workflows/native-git-object-ref.yml'
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        format: [sha1, sha256]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run stock Git fixture
+        shell: bash
+        run: |
+          sha256sum tests/fixtures/native-git-object-ref/check.sh
+          bash tests/fixtures/native-git-object-ref/check.sh "${{ matrix.format }}"
