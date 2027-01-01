@@ -27,4 +27,8 @@ jobs:
           sha256sum go.mod go.sum
           pattern='^TestReactor(Basic|WithEvidence|VotingPowerChange|ValidatorSetChanges)$'
           go test -mod=readonly ./consensus -list "$pattern"
-          go test -mod=readonly -count=1 -timeout=5m -v ./consensus -run "$pattern"
+          status=0
+          go test -mod=readonly -count=1 -timeout=5m -json ./consensus -run "$pattern" > "$RUNNER_TEMP/reactor.json" || status=$?
+          jq -r 'select(.Test and (.Action=="pass" or .Action=="fail" or .Action=="skip")) | [.Action,.Test] | @tsv' "$RUNNER_TEMP/reactor.json"
+          jq -e '[select(.Action=="pass" and .Test and (.Test|test("^TestReactor(Basic|WithEvidence|VotingPowerChange|ValidatorSetChanges)$"))) | .Test] | unique | length==4' -s "$RUNNER_TEMP/reactor.json"
+          test "$status" = 0
