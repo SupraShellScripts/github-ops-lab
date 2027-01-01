@@ -194,3 +194,27 @@ jobs:
               echo "CONTROL $vendor direct push restriction allowed collaborator merge"
            fi
           done
+          git clone --bare -q --single-branch --no-tags -b restricted "$url" protected.git
+          git -C protected.git bundle create "$dir/after-protection.bundle" refs/heads/restricted
+          git clone --bare -q -b restricted after-protection.bundle rescued
+          git -C rescued push "$restored" HEAD:refs/heads/restricted
+          restapi=repos/fixtureuser/restored
+          curl -fsS --user "fixtureuser:$pass" "$api/$restapi/branch_protections" | jq -e 'length==0'
+          echo "PASS $vendor post-policy bundle omitted server rules"
+          post "$restapi/branch_protections" '{"rule_name":"restricted","branch_name":"restricted","enable_push":false,"enable_merge_whitelist":true,"merge_whitelist_usernames":["fixtureuser"]}' >reapplied
+          curl -fsS --user "fixtureuser:$pass" "$api/$restapi/branch_protections/restricted" | jq -e '(.enable_push==false) and (.enable_merge_whitelist==true) and (.merge_whitelist_usernames==["fixtureuser"])'
+          curl -fsS --user "fixtureuser:$pass" -H 'Content-Type: application/json' -X PUT --data '{"permission":"write"}' "$api/$restapi/collaborators/participant"
+          export GIT_SSH_COMMAND="${owner%fixture_key}participant_key"
+          git -C contributor push "$restored" HEAD:refs/heads/development
+          if git -C contributor push "$restored" HEAD:refs/heads/restricted 2>why; then exit 1;fi
+          grep 'remote rejected' why
+          collab --data '{"title":"restore","base":"restricted","head":"development"}' "$api/$restapi/pulls" >pr2
+          id=$(jq -er .number pr2)
+          for i in {1..15}; do if collab "$api/$restapi/pulls/$id" | jq -e '.mergeable==true'; then break; fi; sleep 1; done
+          collab "$api/$restapi/pulls/$id" | jq -e '.mergeable==true'
+          code=$(curl -sS --user "participant:$second" -H 'Content-Type: application/json' --data '{"Do":"merge"}' "$api/$restapi/pulls/$id/merge" -o merged -w '%{http_code}')
+          test "$code" = 405
+          git clone -q --bare --single-branch --no-tags -b restricted "$restored" confirmed
+          test "$(git -C confirmed rev-parse HEAD)" = "$(git -C original rev-parse HEAD)"
+          git -C confirmed fsck --strict
+          echo "PASS $vendor restored policy before collaborator access and denied both routes at exact original tip"
