@@ -1,0 +1,117 @@
+name: Native Git consensus application network
+on:
+  push:
+    branches:
+      - rdte/git-consensus-network-20270101
+    paths:
+      - 'tests/fixtures/git-consensus-network/**'
+      - '.github/workflows/git-consensus-network.yml'
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: lab
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: cometbft/cometbft
+          ref: 5c01e19cd89342a8f9687000be177786f1014b2a
+          path: upstream
+          persist-credentials: false
+      - name: Four mixed-format native Git application processes and signed state proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C
+          export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+          export GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z
+          sha256sum lab/tests/fixtures/git-consensus-network/main.go
+          test "$(git -C upstream rev-parse HEAD)" = 5c01e19cd89342a8f9687000be177786f1014b2a
+          mkdir upstream/abci/example/gitnetwork
+          cp lab/tests/fixtures/git-consensus-network/main.go upstream/abci/example/gitnetwork/
+          cd upstream
+          go version
+          root=$(mktemp -d)
+          declare -a ids pids apps commits formats
+          cleanup(){ for i in 0 1 2 3; do for p in "${pids[$i]:-}" "${apps[$i]:-}"; do if test -n "$p"; then kill "$p" 2>/dev/null || true; fi; done; done; for i in 0 1 2 3; do for p in "${pids[$i]:-}" "${apps[$i]:-}"; do if test -n "$p"; then wait "$p" 2>/dev/null || true; fi; done; done; rm -rf "$root"; }
+          trap cleanup EXIT
+          go build -mod=readonly -o "$root/comet" ./cmd/cometbft
+          go build -mod=readonly -o "$root/app" ./abci/example/gitnetwork
+          "$root/comet" testnet --v 4 --o "$root/network" --populate-persistent-peers=false
+          formats=(sha1 sha256 sha1 sha256)
+          for i in 0 1 2 3; do
+           ids[$i]=$("$root/comet" show-node-id --home "$root/network/node$i")
+           "$root/app" serve "$root/state$i.git" "${formats[$i]}" "tcp://127.0.0.1:$((26860+i))" >"$root/app$i.log" 2>&1 &
+           apps[$i]=$!
+          done
+          test "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l)" = 4
+          for i in 1 2 3; do cmp "$root/network/node0/config/genesis.json" "$root/network/node$i/config/genesis.json"; done
+          cp "$root/network/node0/config/genesis.json" "$root/trusted.genesis.json"
+          sha256sum "$root/trusted.genesis.json"
+          start(){
+           local i=$1 j peers=''
+           for j in 0 1 2 3; do if test "$i" != "$j"; then peers="${peers:+$peers,}${ids[$j]}@127.0.0.1:$((26660+j))"; fi; done
+           "$root/comet" start --home "$root/network/node$i" --proxy_app="tcp://127.0.0.1:$((26860+i))" --rpc.laddr "tcp://127.0.0.1:$((26760+i))" --p2p.laddr "tcp://127.0.0.1:$((26660+i))" --p2p.persistent_peers "$peers" --p2p.pex=false >"$root/node$i.log" 2>&1 &
+           pids[$i]=$!
+          }
+          rpc(){ local i=$1 endpoint=$2; curl --fail --silent --show-error --max-time 3 "http://127.0.0.1:$((26760+i))/$endpoint" 2>/dev/null; }
+          height(){ rpc "$1" status | jq -er '.result.sync_info.latest_block_height | tonumber'; }
+          wait_height(){
+           local i=$1 target=$2 h
+           for _ in {1..75}; do
+            h=$(height "$i" || true); if [[ "$h" =~ ^[0-9]+$ ]] && ((h>=target)); then return 0; fi
+            if ! kill -0 "${pids[$i]}" 2>/dev/null || ! kill -0 "${apps[$i]}" 2>/dev/null; then echo "node or application $i exited"; tail -n 12 "$root/node$i.log" "$root/app$i.log"; return 1; fi
+            sleep 1
+           done
+           echo "node $i did not attain height $target"; tail -n 12 "$root/node$i.log" "$root/app$i.log"; return 1
+          }
+          sleep 2
+          for i in 0 1 2 3; do start "$i"; done
+          for i in 0 1 2 3; do wait_height "$i" 3; done
+          tx=$(curl --fail --silent --show-error --max-time 30 'http://127.0.0.1:26760/broadcast_tx_commit?tx=0x776964676574')
+          printf '%s' "$tx" | jq -e '(.error==null) and ((.result.check_tx.code // 0)==0) and ((.result.tx_result.code // .result.deliver_tx.code // 0)==0) and (.result.height|tonumber>0)' >/dev/null
+          th=$(printf '%s' "$tx" | jq -r '.result.height|tonumber')
+          for i in 0 1 2 3; do wait_height "$i" "$((th+2))"; test "$(rpc "$i" 'abci_query?data=0x6b' | jq -er '.result.response.value')" = 'd2lkZ2V0'; done
+          rpc 0 "commit?height=$((th+1))" > "$root/signed-commit.json"
+          for i in 0 1 2 3; do
+           while read -r c; do
+            raw=$(git --git-dir="$root/state$i.git" show "$c:state.txt")
+            if test "${raw%%$'\n'*}" = "$th"; then commits[$i]=$c; break; fi
+           done < <(git --git-dir="$root/state$i.git" rev-list refs/heads/state)
+           test -n "${commits[$i]:-}"
+           git --git-dir="$root/state$i.git" show "${commits[$i]}:state.txt" > "$root/state$i.txt"
+           "$root/app" verify "$root/trusted.genesis.json" "$root/signed-commit.json" "$root/state$i.txt"
+          done
+          for i in 1 2 3; do cmp "$root/state0.txt" "$root/state$i.txt"; done
+          test "${commits[0]}" = "${commits[2]}"
+          test "${commits[1]}" = "${commits[3]}"
+          test "${commits[0]}" != "${commits[1]}"
+          echo "PASS four Git-backed application processes, identical logical state, same-format OID equality, cross-format OID distinction at height $th"
+          # Stop live writers before retention and recovery tests.
+          for i in 0 1 2 3; do kill "${pids[$i]}"; wait "${pids[$i]}" || true; unset 'pids[i]'; done
+          for i in 0 1 2 3; do kill "${apps[$i]}"; wait "${apps[$i]}" || true; unset 'apps[i]'; done
+          repo="$root/state0.git"
+          g(){ git --git-dir="$repo" "$@"; }
+          b1=$(g hash-object -w --stdin < "$root/trusted.genesis.json")
+          b2=$(g hash-object -w --stdin < "$root/signed-commit.json")
+          b3=$(g hash-object -w --stdin < "$root/state0.txt")
+          tree=$(printf '100644 blob %s\tgenesis.json\n100644 blob %s\tcommit.json\n100644 blob %s\tstate.txt\n' "$b1" "$b2" "$b3" | g mktree)
+          proof=$(g commit-tree "$tree" -p "${commits[0]}" -m 'synthetic certified state proof')
+          g update-ref refs/heads/certified "$proof" ""
+          g gc --prune=now
+          git clone -q --bare --no-local "$repo" "$root/cold.git"
+          git --git-dir="$root/cold.git" fsck --strict --full
+          for item in genesis.json commit.json state.txt; do git --git-dir="$root/cold.git" show "refs/heads/certified:$item" > "$root/cold-$item"; done
+          cmp "$root/trusted.genesis.json" "$root/cold-genesis.json"
+          cmp "$root/state0.txt" "$root/cold-state.txt"
+          "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/cold-state.txt"
+          git --git-dir="$root/cold.git" show 'refs/heads/certified^:state.txt' > "$root/parent-state.txt"
+          cmp "$root/parent-state.txt" "$root/cold-state.txt"
+          printf '%d\nother\n' "$th" > "$root/tampered.txt"
+          if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/tampered.txt"; then exit 1; fi
+          echo "PASS verified signed next-header proof survives GC and cold native clone; changed state denied"
