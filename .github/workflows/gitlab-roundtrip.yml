@@ -28,20 +28,16 @@ jobs:
           docker pull "$image"
           docker image inspect --format '{{index .RepoDigests 0}}' "$image"
           docker run -d --name fixture --hostname gitlab.local --shm-size 256m -p 127.0.0.1:13000:80 -p 127.0.0.1:12222:22 -e "GITLAB_OMNIBUS_CONFIG=external_url 'http://gitlab.local'; gitlab_rails['gitlab_shell_ssh_port']=12222; prometheus_monitoring['enable']=false; puma['worker_processes']=0; sidekiq['concurrency']=5; gitlab_rails['usage_ping_enabled']=false; gitlab_rails['gitlab_signup_enabled']=false" "$image"
-          ready() { docker exec fixture curl -fsS --max-time 4 -H 'Host: gitlab.local' http://127.0.0.1/-/readiness >/dev/null 2>&1 || curl -fsS --max-time 4 -H 'Host: gitlab.local' http://127.0.0.1:13000/users/sign_in >/dev/null 2>&1; }
-          for i in {1..75}; do
-            if ready; then break; fi
-            if test $((i%15)) = 0; then docker exec fixture gitlab-ctl status || true; fi
+          for i in {1..70}; do
+            if docker exec fixture gitlab-ctl status puma >/dev/null 2>&1 && docker exec fixture gitlab-ctl status gitaly >/dev/null 2>&1 && docker exec fixture gitlab-ctl status sshd >/dev/null 2>&1; then break; fi
             sleep 4
           done
-          if ! ready; then
-            docker exec fixture gitlab-ctl status || true
-            docker logs fixture 2>&1 | grep -E 'ERROR:|FATAL:|Error executing action|exception|No space left|not enough memory' | cut -c1-120 | tail -10 || true
-            docker exec fixture gitlab-ctl status postgresql
-          fi
+          docker exec fixture gitlab-ctl status
           ssh-keygen -q -t ed25519 -N '' -f fixture_key
+          chmod 0644 fixture_key.pub
           docker cp fixture_key.pub fixture:/tmp/fixture_key.pub
           docker exec fixture gitlab-rails runner 'u=User.find_by_username("root"); p=Projects::CreateService.new(u,{name:"sample",path:"sample",namespace_id:u.namespace.id,visibility_level:0,initialize_with_readme:false}).execute; abort p.errors.full_messages.inspect unless p.persisted?; Key.create!(user:u,title:"Temporary fixture key",key:File.read("/tmp/fixture_key.pub").strip); puts "VERSION #{Gitlab::VERSION} #{p.full_path}"'
+          for i in {1..30}; do if docker exec fixture gitlab-ctl status gitlab-workhorse >/dev/null 2>&1 && docker exec fixture curl -sf --unix-socket /var/opt/gitlab/gitlab-rails/sockets/gitlab.socket http://localhost/-/health >/dev/null; then break; fi; sleep 2; done
           host=$(docker exec fixture cat /etc/gitlab/ssh_host_ed25519_key.pub)
           printf '[127.0.0.1]:12222 %s\n' "$host" > known_hosts
           export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts -i $dir/fixture_key"
