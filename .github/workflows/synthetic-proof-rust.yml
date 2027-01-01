@@ -129,6 +129,8 @@ jobs:
              g(){ git --git-dir=proof.git "$@"; }
              g fsck --full --strict
              g show HEAD:genesis.json > trusted-genesis.json
+             echo "$genesis  trusted-genesis.json" | sha256sum -c -
+             test "$(g ls-tree --name-only HEAD | paste -sd,)" = "commit.json,genesis.json,public.der,r1.json,r2.json,state.txt"
 
              g show HEAD:commit.json > commit.json
              g show HEAD:state.txt > state.txt
