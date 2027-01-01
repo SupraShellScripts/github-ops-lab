@@ -1,0 +1,54 @@
+name: Public AAS product profile
+on:
+  push:
+    branches:
+      - rdte/public-aas-product-profile-20270101
+    paths:
+      - 'tests/fixtures/aas-product-profile/**'
+      - '.github/workflows/aas-product-profile.yml'
+permissions:
+  contents: read
+jobs:
+  product:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: lab
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: admin-shell-io/aas-specs-metamodel
+          ref: ecd191273a28dd9c4e7bb75e923f0f0fe5da444e
+          path: aas
+          persist-credentials: false
+      - name: Independent schema and native Git custody
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          trap 'rm -rf "$root"' EXIT
+          test "$(git -C aas rev-parse HEAD)" = ecd191273a28dd9c4e7bb75e923f0f0fe5da444e
+          sha256sum aas/schemas/json/aas.json lab/tests/fixtures/aas-product-profile/check.py
+          python3 -m venv "$root/venv"
+          "$root/venv/bin/pip" -q install jsonschema==4.26.0
+          "$root/venv/bin/pip" freeze
+          "$root/venv/bin/python" lab/tests/fixtures/aas-product-profile/check.py aas/schemas/json/aas.json "$root"
+          export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+          for fmt in sha1 sha256; do
+            git init -q -b main --object-format="$fmt" "$root/$fmt"
+            cp "$root/R1.json" "$root/$fmt/product.json"
+            git -C "$root/$fmt" add product.json
+            git -C "$root/$fmt" commit -qm revision-one
+            cp "$root/R2.json" "$root/$fmt/product.json"
+            git -C "$root/$fmt" commit -qam revision-two
+            git -C "$root/$fmt" gc --prune=now
+            git -C "$root/$fmt" bundle create "$root/$fmt.bundle" --all
+            git clone -q -b main "$root/$fmt.bundle" "$root/$fmt-cold"
+            git -C "$root/$fmt-cold" fsck --strict --full
+            git -C "$root/$fmt-cold" show HEAD^:product.json > "$root/old.json"
+            cmp "$root/R1.json" "$root/old.json"
+            cmp "$root/R2.json" "$root/$fmt-cold/product.json"
+            echo "PASS $fmt AAS revision bytes preserved through GC/bundle/cold clone"
+          done
