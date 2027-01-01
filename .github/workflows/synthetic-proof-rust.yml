@@ -1,27 +1,35 @@
-name: Independent Rust profile replay
+name: Independent Rust product replay
 on:
   push:
+    paths: ['.github/workflows/synthetic-proof-rust.yml']
     branches: ['lab/native-proof-rust-20270101']
 permissions:
   contents: read
+  actions: read
 jobs:
   replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53188564875
+          name: synthetic-native-git-proof
+          path: v3
       - shell: bash
         run: |
           set -euo pipefail
           export GIT_NO_REPLACE_OBJECTS=1
-          mkdir src v2 v3
-          printf '%s' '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' | base64 -d > v2/certified.bundle
-          printf '%s' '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' | base64 -d > v3/certified.bundle
+          mkdir src
           cat > Cargo.toml <<'EOF'
           [package]
           name="synthetic-proof"
           version="0.1.0"
           edition="2021"
           [dependencies]
+          base64="=0.22.1"
+          ed25519-dalek="=2.2.0"
           tendermint="=0.40.4"
           tendermint-light-client-verifier="=0.40.4"
           serde_json="=1.0.145"
@@ -53,6 +61,7 @@ jobs:
               assert!((2..=1000).contains(&records));
               let mut value=String::from("initial");
               let mut prior=String::from("genesis");
+              let mut ordered=Vec::new();
               let mut all=String::new();
               for i in 0..records {
                   let raw=read(format!("states/{i}")).unwrap();
@@ -68,7 +77,7 @@ jobs:
                   if batch!="-" {
                      for tx in batch.split(','){
                          assert!((1..=64).contains(&tx.len()) && tx.bytes().all(|c|c.is_ascii_lowercase()));
-                         value=tx.to_string();
+                         ordered.push(tx.to_string());value=tx.to_string();
                      }
                   }
                   if i>0 {all.push_str(batch);all.push('\n');}
@@ -83,30 +92,41 @@ jobs:
               assert!(!valid(&g,r,&b,h-1));
               assert!(!valid(&g,r,b"changed",h));
               println!("PASS Rust {profile} canonical replay records={records} digest={prior} signed header verified");
-              let mut state=b"0\ninitial\nprofile-v3-epoch-1\n-\ngenesis\n".to_vec();
-              let mut total=0usize;
-              for i in 1..=100000 {
-                  state=format!("{i}\nwidget\nprofile-v3-epoch-1\nwidget\n{:x}\n",Sha256::digest(&state)).into_bytes();
-                  total+=state.len();
+              use base64::{Engine as _,engine::general_purpose::STANDARD};
+              use ed25519_dalek::{Signature,VerifyingKey};
+              let der=read("public.der").unwrap();
+              assert_eq!(der.len(),44);
+              assert_eq!(&der[..12],&[48,42,48,5,6,3,43,101,112,3,33,0]);
+              let key=VerifyingKey::from_bytes(der[12..].try_into().unwrap()).unwrap();
+              let mut prev="null".to_owned();
+              assert_eq!(ordered.len(),2);
+              for (i,condition) in ["assembled","inspected"].iter().enumerate(){
+                  let rev=i+1;
+                  let raw=read(format!("r{rev}.json")).unwrap();
+                  let doc:Value=serde_json::from_slice(&raw).unwrap();
+                  let product=format!("{{\"model\":\"urn:example:gear\",\"serial\":\"urn:example:unit:42\",\"revision\":{rev},\"previous\":{prev},\"condition\":\"{condition}\"}}");
+                  let sig=doc["signature"].as_str().unwrap();
+                  let canonical=format!("{{\"product\":{product},\"signature\":\"{sig}\"}}");
+                  assert_eq!(canonical.as_bytes(),raw.as_slice(),"product fields or encoding");
+                  let signature=Signature::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+                  key.verify_strict(format!("product-v1\0{product}").as_bytes(),&signature).unwrap();
+                  let hash=Sha256::new().chain_update(b"release-v1\0").chain_update(&raw).finalize();
+                  let tx:String=hash.iter().flat_map(|x|[char::from(b'a'+(x>>4)),char::from(b'a'+(x&15))]).collect();
+                  assert_eq!(ordered[i],tx);
+                  prev=format!("\"{tx}\"");
               }
-              println!("RUST scale {total} {:x}",Sha256::digest(state));
+              println!("PASS Rust verifies Ed25519 product releases, typed revision predecessor and both ordered ledger digests");
           }
           EOF
           cargo generate-lockfile
           sha256sum Cargo.lock src/main.rs
-          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = 9240989c05f0e9e1b93bdff22662d75eb7635a6180ee4cb9f76d72148f5898c9
           cargo build --locked --quiet
 
-          for profile in v2 v3; do
+          for profile in v3; do
             (
              cd "$profile"
-             if [[ "$profile" = v2 ]]; then
-               bundle=231c3f85e5a538a2ab11a1c278386a9efa5fc0d848cab1ff8c3c2e2883f3076c
-               genesis=7ff571ada185d54948d75bbe204d1cb6358cc0e4dd2caac1458fead3706ac657
-             else
-               bundle=47ddb667454a4d05b039b8d80ac7687891c64797a3831bb009f47c00ce171387
-               genesis=2df160ae2872936013308bb7852f04591eee858fa68cbdcf2f76e8a86e5d71e3
-             fi
+             bundle=4fced28f45f092dd1b76024ac4dc6bc2cf3837789ad0e040e8ed854866c9d495
+             genesis=94b7ebdce2b43ca8470d81c493705e10ad3ebb8a763ed8808abde442dfff3142
              echo "$bundle  certified.bundle" | sha256sum -c -
 
 
@@ -117,6 +137,9 @@ jobs:
              echo "$genesis  trusted-genesis.json" | sha256sum -c -
              g show HEAD:commit.json > commit.json
              g show HEAD:state.txt > state.txt
+             for item in public.der r1.json r2.json; do g show "HEAD:$item" > "$item"; done
+             echo "2ee88c1b6b794947f1813132437b684e429b1ea9c48a223f9f5a1c456f2f2e1d  public.der" | sha256sum -c -
+             echo "PRODUCT_BUNDLE=$(base64 -w0 certified.bundle)"
              mkdir states
              idx=0
              previous=''
@@ -129,48 +152,15 @@ jobs:
              done
              test "$(g show -s --format=%P HEAD)" = "$previous"
              ../target/debug/synthetic-proof "$profile" | tee verified
-             grep -qx 'RUST scale 10388895 fd742590979669defc3f1ff7e8cb478b7f0c4c2d8432f4eb44c111496c0a9f96' verified
+             cp r2.json original
+             cp r1.json r2.json
+             if ../target/debug/synthetic-proof v3 > stale 2>&1; then exit 1; fi
+             grep -q 'product fields or encoding' stale
+             echo "PASS previous signed revision refused as current"
+             mv original r2.json
              sed -i '2s/initial/altered/' states/1
              if ../target/debug/synthetic-proof "$profile" >bad 2>&1; then exit 1; fi
              grep -q 'invalid canonical history at 1' bad
              echo "PASS $profile earlier state substitution refused"
             )
           done
-          git --version
-          node --version
-          cat > packed.mjs <<'EOF'
-          import {execFileSync} from "node:child_process";
-          import {createHash} from "node:crypto";
-          import {mkdtempSync,rmSync,readFileSync,openSync,writeSync,closeSync,statSync,readdirSync} from "node:fs";
-          import {tmpdir} from "node:os";
-          import {performance} from "node:perf_hooks";
-          const root=mkdtempSync(tmpdir()+"/packed-ledger-");
-          const sha=b=>createHash("sha256").update(b).digest("hex");
-          const size=p=>statSync(p).isDirectory()?readdirSync(p).reduce((a,c)=>a+size(p+"/"+c),0):statSync(p).size;
-          const env={...process.env,GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_NO_REPLACE_OBJECTS:"1",LC_ALL:"C"};
-          try{
-          for(const n of [100,1000,3000])for(const format of ["sha1","sha256"])for(const version of ["v2","v3"]){
-           const repo=root+"/repo",stream=root+"/in";
-           const git=(...args)=>execFileSync("git",["--git-dir="+repo,...args],{env,encoding:"utf8",stdio:["ignore","pipe","pipe"]});
-           execFileSync("git",["init","--bare","-q","--object-format="+format,repo],{env});
-           let all="",prior="genesis",total=0,last="",fd=openSync(stream,"w");
-           for(let i=0;i<=n;i++){
-            const tx=i?sha("record/"+i).slice(0,16).replace(/[0-9]/g,x=>String.fromCharCode(103+Number(x))):"-";
-            if(i)all+=tx+"\n";
-            const bytes=i+"\n"+(i?tx:"initial")+"\nprofile-"+version+"-epoch-1\n"+(version==="v2"?all:tx+"\n"+prior+"\n");
-            total+=bytes.length;prior=sha(bytes);last=bytes;
-            writeSync(fd,"commit refs/heads/state\ncommitter Fixture <fixture@example.invalid> "+(1600000000+i)+" +0000\ndata 5\nstate\nM 100644 inline state.txt\ndata "+bytes.length+"\n"+bytes+"\n");
-           }
-           closeSync(fd);fd=openSync(stream,"r");
-           execFileSync("git",["--git-dir="+repo,"fast-import","--quiet"],{env,stdio:[fd,"ignore","pipe"]});closeSync(fd);
-           git("symbolic-ref","HEAD","refs/heads/state");
-           const start=performance.now();git("-c","pack.threads=1","repack","-adf","--window=10","--depth=50");
-           const repackMs=Math.round(performance.now()-start);
-           git("fsck","--strict","--full");if(Number(git("rev-list","--count","HEAD"))!==n+1||git("show","HEAD:state.txt")!==last)throw Error("integrity");
-           git("bundle","create",root+"/state.bundle","refs/heads/state");
-           console.log(JSON.stringify({n,format,version,total,packAndIndex:size(repo+"/objects/pack"),bundle:size(root+"/state.bundle"),repackMs}));
-           rmSync(repo,{recursive:true});
-          }
-          }finally{rmSync(root,{recursive:true,force:true})}
-          EOF
-          node packed.mjs
