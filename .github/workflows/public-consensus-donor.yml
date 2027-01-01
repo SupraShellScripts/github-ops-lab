@@ -25,7 +25,6 @@ jobs:
           git rev-parse HEAD
           go version
           sha256sum go.mod go.sum
-          go test -mod=readonly ./consensus -list '^TestReactor(Basic|WithEvidence|VotingPowerChange|ValidatorSetChanges)
-
-          go test -mod=readonly -count=1 -timeout=5m -v ./consensus -run '^TestReactor(Basic|WithEvidence|VotingPowerChange|ValidatorSetChanges)
-
+          pattern='^TestReactor(Basic|WithEvidence|VotingPowerChange|ValidatorSetChanges)$'
+          go test -mod=readonly ./consensus -list "$pattern"
+          go test -mod=readonly -count=1 -timeout=5m -v ./consensus -run "$pattern"
