@@ -2,7 +2,7 @@ name: Native Git consensus application network
 on:
   push:
     branches:
-      - rdte/git-proof-history-20270101
+      - rdte/git-proof-incremental-20270101
     paths:
       - 'tests/fixtures/git-consensus-network/**'
       - '.github/workflows/git-consensus-network.yml'
@@ -116,7 +116,7 @@ jobs:
           printf '%d\nother\n' "$th" > "$root/tampered.txt"
           if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/tampered.txt"; then exit 1; fi
           "$root/app" lineage "$root/cold.git" 'refs/heads/certified^' "$root/cold-state.txt"
-          sed '4s/^-$/invented/' "$root/cold-state.txt" > "$root/substitute"
+          sed '4s/^widget$/invented,widget/' "$root/cold-state.txt" > "$root/substitute"
           if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/substitute" 2>"$root/error"; then exit 1; fi
           grep 'poststate binding' "$root/error"
           echo "PASS certificate rejects different validated events with identical final value and height"
@@ -132,6 +132,7 @@ jobs:
           grep 'history mismatch' "$root/error"
           echo "PASS replay rejects earlier changed Git record under identical certified tip state"
           echo "PASS verified signed next-header proof survives GC and cold native clone; changed state denied"
+          "$root/app" scale
           mkdir "$RUNNER_TEMP/git-proof"
           git --git-dir="$root/cold.git" bundle create "$RUNNER_TEMP/git-proof/certified.bundle" refs/heads/certified
           cp "$root/trusted.genesis.json" "$RUNNER_TEMP/git-proof/trusted-genesis.json"
