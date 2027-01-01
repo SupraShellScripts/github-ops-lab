@@ -194,7 +194,7 @@ jobs:
              writeFileSync("signature",sign(null,Buffer.from(line),privateKey));
              appendFileSync(env.GITHUB_OUTPUT,"pub="+pub+"\n");
              console.log("RECEIPT-KEY",pub);
-             NODE
+          NODE
              git init -q --bare --object-format=sha256 ack.git
              a(){ git --git-dir=ack.git "$@"; }
              tree=$(printf '100644 blob %s\treceipt\n100644 blob %s\tsignature\n' "$(a hash-object -w receipt)" "$(a hash-object -w signature)" | a mktree)
