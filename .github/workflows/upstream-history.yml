@@ -1,0 +1,53 @@
+name: Upstream Git portable history checks
+on:
+  push:
+    branches: ['rdte/stock-forge-roundtrip-20270101']
+    paths: ['.github/workflows/upstream-history.yml']
+permissions: {}
+jobs:
+  stock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Build pinned Git and exercise native tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          rev=03b41523c576f26ad34085378717a0c1b287470f
+          curl -fsSL --retry 2 --max-time 100 -o upstream.tar.gz "https://codeload.github.com/git/git/tar.gz/$rev"
+          gzip -dc upstream.tar.gz > upstream.tar
+          test "$(git get-tar-commit-id < upstream.tar)" = "$rev"
+          sha256sum upstream.tar.gz
+          tar -xzf upstream.tar.gz
+          cd "git-$rev"
+          make -s -j4 NO_TCLTK=1 NO_GETTEXT=1 NO_RUST=1 CFLAGS=-O1 all >../build.log 2>&1 || { tail -35 ../build.log; exit 1; }
+          ./git version --build-options
+          cd t
+          failed=0
+          for format in sha1 sha256; do
+            export GIT_TEST_DEFAULT_HASH="$format"
+            for suite in t1400-update-ref.sh t5300-pack-object.sh t5543-atomic-push.sh t5607-clone-bundle.sh t5702-protocol-v2.sh t6020-bundle-misc.sh; do
+              log="$RUNNER_TEMP/$format-$suite.tap"
+              status=0
+              "./$suite" >"$log" 2>&1 || status=$?
+              python3 - "$format" "$suite" "$status" "$log" <<'PY'
+          import sys,json,re,hashlib
+          fmt,suite,status,path=sys.argv[1:]
+          raw=open(path,'rb').read()
+          lines=raw.decode(errors='replace').splitlines()
+          cases=[l for l in lines if re.match(r'^(not )?ok [0-9]+\b',l)]
+          plan=[int(l.split('..')[1].split()[0]) for l in lines if re.match(r'^1\.\.[0-9]+',l)]
+          rows={'format':fmt,'suite':suite,'exit':int(status),'planned':plan,'observed':len(cases),'digest':hashlib.sha256(raw).hexdigest()}
+          for k in ['pass','skip','todo','fail','xpass']:rows[k]=0
+          for l in cases:
+            tag='skip' if re.search(r'#\s*skip',l,re.I) else ('todo' if l.startswith('not ') else 'xpass') if re.search(r'#\s*TODO',l,re.I) else 'fail' if l.startswith('not ') else 'pass'
+            rows[tag]+=1
+            if tag!='pass':print('DETAIL',fmt,suite,tag,l[:200])
+          print('RESULT',json.dumps(rows,sort_keys=True))
+          if plan!=[len(cases)] or not cases or rows['fail'] or int(status):print('INCOMPLETE',fmt,suite,lines[-5:])
+          PY
+              if test "$status" -ne 0 || ! grep -Eq '^1\.\.[1-9]' "$log"; then failed=1; fi
+            done
+          done
+          exit "$failed"
