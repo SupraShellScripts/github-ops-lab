@@ -2,7 +2,7 @@ name: Native Git consensus application network
 on:
   push:
     branches:
-      - rdte/git-consensus-network-20270101
+      - rdte/git-proof-history-20270101
     paths:
       - 'tests/fixtures/git-consensus-network/**'
       - '.github/workflows/git-consensus-network.yml'
@@ -86,6 +86,7 @@ jobs:
            test -n "${commits[$i]:-}"
            git --git-dir="$root/state$i.git" show "${commits[$i]}:state.txt" > "$root/state$i.txt"
            "$root/app" verify "$root/trusted.genesis.json" "$root/signed-commit.json" "$root/state$i.txt"
+           "$root/app" lineage "$root/state$i.git" "${commits[$i]}" "$root/state$i.txt"
           done
           for i in 1 2 3; do cmp "$root/state0.txt" "$root/state$i.txt"; done
           test "${commits[0]}" = "${commits[2]}"
@@ -114,6 +115,22 @@ jobs:
           cmp "$root/parent-state.txt" "$root/cold-state.txt"
           printf '%d\nother\n' "$th" > "$root/tampered.txt"
           if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/tampered.txt"; then exit 1; fi
+          "$root/app" lineage "$root/cold.git" 'refs/heads/certified^' "$root/cold-state.txt"
+          sed '4s/^-$/invented/' "$root/cold-state.txt" > "$root/substitute"
+          if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/substitute" 2>"$root/error"; then exit 1; fi
+          grep 'poststate binding' "$root/error"
+          echo "PASS certificate rejects different validated events with identical final value and height"
+          before=${commits[0]}
+          g show "$before^:state.txt" | sed -e '2s/^initial$/invented/' -e '4s/^-$/invented/' > "$root/bad-parent"
+          fake=$(g hash-object -w --stdin < "$root/bad-parent")
+          ft=$(printf '100644 blob %s\tstate.txt\n' "$fake" | g mktree)
+          fp=$(g commit-tree "$ft" -p "$before^^" -m 'alternate predecessor')
+          alt=$(g commit-tree "$(g rev-parse "$before:")" -p "$fp" -m 'identical certified state')
+          g update-ref refs/heads/alternate "$alt" ""
+          g fsck --full --strict
+          if "$root/app" lineage "$repo" "$alt" "$root/cold-state.txt" 2>"$root/error"; then exit 1; fi
+          grep 'history mismatch' "$root/error"
+          echo "PASS replay rejects earlier changed Git record under identical certified tip state"
           echo "PASS verified signed next-header proof survives GC and cold native clone; changed state denied"
           mkdir "$RUNNER_TEMP/git-proof"
           git --git-dir="$root/cold.git" bundle create "$RUNNER_TEMP/git-proof/certified.bundle" refs/heads/certified
