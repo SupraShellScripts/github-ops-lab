@@ -1,0 +1,72 @@
+name: Disposable GitLab CE stock Git round trip
+on:
+  push:
+    branches: ['rdte/stock-forge-roundtrip-20270101']
+    paths: ['.github/workflows/gitlab-roundtrip.yml']
+permissions: {}
+jobs:
+  ssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - shell: bash
+        env:
+          vendor: gitlab-ce
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          cd "$dir"
+          trap 'docker rm -f fixture >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
+          git --version
+          printf '%s' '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' | base64 -d > input.bundle
+          echo 'f29db54c1bcfa25d4e6f9f2861a092d571c8a985429a242c2c936712cd3f24d8  input.bundle' | sha256sum -c -
+          git clone -q --bare -b certified input.bundle original
+          want=05f1bf4d458177006dd256123c4891e3252695fd
+          test "$(git -C original rev-parse HEAD)" = "$want"
+          image=gitlab/gitlab-ce:18.8.2-ce.0
+          docker pull "$image"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$image"
+          docker run -d --name fixture --hostname gitlab.local --shm-size 256m -p 127.0.0.1:13000:80 -p 127.0.0.1:12222:22 -e "GITLAB_OMNIBUS_CONFIG=external_url 'http://gitlab.local'; gitlab_rails['gitlab_shell_ssh_port']=12222; prometheus_monitoring['enable']=false; puma['worker_processes']=0; sidekiq['concurrency']=5; gitlab_rails['usage_ping_enabled']=false; gitlab_rails['gitlab_signup_enabled']=false" "$image"
+          for i in {1..120}; do if curl -sf --max-time 4 http://127.0.0.1:13000/-/readiness >/dev/null; then break; fi; sleep 4; done
+          curl -fsS --max-time 10 http://127.0.0.1:13000/-/readiness
+          ssh-keygen -q -t ed25519 -N '' -f fixture_key
+          docker cp fixture_key.pub fixture:/tmp/fixture_key.pub
+          docker exec fixture gitlab-rails runner 'u=User.find_by_username("root"); p=Projects::CreateService.new(u,{name:"sample",path:"sample",namespace_id:u.namespace.id,visibility_level:0,initialize_with_readme:false}).execute; abort p.errors.full_messages.inspect unless p.persisted?; Key.create!(user:u,title:"Temporary fixture key",key:File.read("/tmp/fixture_key.pub").strip); puts "VERSION #{Gitlab::VERSION} #{p.full_path}"'
+          host=$(docker exec fixture cat /etc/gitlab/ssh_host_ed25519_key.pub)
+          printf '[127.0.0.1]:12222 %s\n' "$host" > known_hosts
+          export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts -i $dir/fixture_key"
+          url=ssh://git@127.0.0.1:12222/root/sample.git
+          git -C original push "$url" HEAD~2:refs/heads/main
+          git -C original push "$url" HEAD:refs/heads/main
+          git -C original push "$url" HEAD:refs/heads/certified HEAD:refs/tags/synthetic-v1
+          git clone -q --bare -b certified "$url" cold
+          git -C cold fsck --strict --full
+          for name in main certified refs/tags/synthetic-v1; do test "$(git -C cold rev-parse "$name")" = "$want"; done
+          cmp <(git -C original rev-list --objects HEAD | sort) <(git -C cold rev-list --objects HEAD | sort)
+          for f in commit.json genesis.json public.der r1.json r2.json state.txt; do cmp <(git -C original show HEAD:$f) <(git -C cold show HEAD:$f); done
+          echo "PASS $vendor SSH fast-forward, branch, tag, cold clone, exact closure and six product files $want"
+          git -C original push "$url" HEAD:refs/heads/probe
+          git -C original push "$url" HEAD:refs/heads/atomic1 HEAD:refs/heads/atomic2 --atomic
+          echo "PASS $vendor two-ref atomic push"
+          if git -C original push "$url" --force-with-lease=refs/heads/probe:$(git -C original rev-parse HEAD~2) HEAD~1:refs/heads/probe 2>refusal; then exit 1; fi
+          grep -q 'stale info' refusal
+          test "$(git ls-remote "$url" refs/heads/probe | cut -f1)" = "$want"
+          echo "PASS $vendor stale lease refused, tip unchanged"
+          git -C original push "$url" --force-with-lease=refs/heads/probe:$want HEAD~1:refs/heads/probe
+          test "$(git ls-remote "$url" refs/heads/probe | cut -f1)" = "$(git -C original rev-parse HEAD~1)"
+          echo "CONTROL $vendor unprotected test branch accepts valid Git rewind"
+          if git -C original push "$url" HEAD:refs/synthetic/proof 2>diagnostic; then
+            git -C cold fetch "$url" refs/synthetic/proof:refs/synthetic/proof
+            test "$(git -C cold rev-parse refs/synthetic/proof)" = "$want"
+            echo "OBSERVED $vendor custom ref fetched explicitly"
+          else
+            cat diagnostic
+            echo "OBSERVED $vendor custom ref unavailable"
+          fi
+          git -C cold gc --prune=now
+          git -C cold bundle create "$dir/roundtrip.bundle" refs/heads/certified
+          git clone -q --bare -b certified roundtrip.bundle checked
+          test "$(git -C checked rev-parse HEAD)" = "$want"
+          git -C checked fsck --strict --full
+          echo "PASS $vendor bundle after local GC"
