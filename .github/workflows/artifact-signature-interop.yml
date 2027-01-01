@@ -1,0 +1,23 @@
+name: Artifact signature interoperability
+on:
+  push:
+    branches:
+      - rdte/artifact-signature-interop-20270101
+    paths:
+      - 'tests/fixtures/artifact-signature-interop/**'
+      - '.github/workflows/artifact-signature-interop.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compare native implementations
+        shell: bash
+        run: |
+          sha256sum tests/fixtures/artifact-signature-interop/check.sh
+          bash tests/fixtures/artifact-signature-interop/check.sh
