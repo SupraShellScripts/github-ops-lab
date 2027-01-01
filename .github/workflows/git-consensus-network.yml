@@ -96,21 +96,31 @@ jobs:
            local i="$1" repo="$root/state$1.git" fmt="${formats[$1]}" port="tcp://127.0.0.1:$((26860+$1))" target old oldH bad tree parent fkey
            kill "${pids[$i]}"; wait "${pids[$i]}" || true; unset 'pids[i]'
            kill "${apps[$i]}"; wait "${apps[$i]}" || true; unset 'apps[i]'
+           # Record last committed height before removing the origin. Obtain exact state and tip from a different validator.
+           local observer=$((i-2)) mirror="state$((i-2)).git" candidate observed oldHash
+           export PIN_HEIGHT
+           PIN_HEIGHT=$(git --git-dir="$repo" show HEAD:state.txt | sed -n 1p)
+           export TRUSTED_GENESIS="$root/trusted.genesis.json" GENESIS_SHA256="$genpin"
+           export CHECKPOINT_STATE="$root/pin$i.state" CHECKPOINT_PROOF="$root/pin$i.json"
+           wait_height "$observer" "$((PIN_HEIGHT+2))"
+           rpc "$observer" "commit?height=$((PIN_HEIGHT+1))" > "$CHECKPOINT_PROOF"
+           export PIN_TIP=''
+           while read -r candidate; do
+            observed=$(git --git-dir="$root/$mirror" show "$candidate:state.txt" | sed -n 1p)
+            if test "$observed" = "$PIN_HEIGHT"; then PIN_TIP="$candidate"; break; fi
+           done < <(git --git-dir="$root/$mirror" rev-list refs/heads/state)
+           test -n "$PIN_TIP"
+           git --git-dir="$root/$mirror" show "$PIN_TIP:state.txt" > "$CHECKPOINT_STATE"
+           export PIN_DIGEST
+           PIN_DIGEST=$(sha256sum "$CHECKPOINT_STATE"|cut -d' ' -f1)
+           "$root/app" verify "$TRUSTED_GENESIS" "$CHECKPOINT_PROOF" "$CHECKPOINT_STATE"
+           echo "PASS $fmt observer=$observer pin before clone height=$PIN_HEIGHT oid=$PIN_TIP digest=$PIN_DIGEST"
            git --git-dir="$repo" gc --prune=now
            git clone -q --bare --no-local "$repo" "$repo.restore"
            mv "$repo" "$repo.original"
            mv "$repo.restore" "$repo"
            rg(){ git --git-dir="$repo" "$@"; }
            rg fsck --full --strict
-           export TRUSTED_GENESIS="$root/trusted.genesis.json"
-           export GENESIS_SHA256="$genpin"
-           export CHECKPOINT_STATE="$root/pin$i.state" CHECKPOINT_PROOF="$root/pin$i.json"
-           rg show HEAD:state.txt > "$CHECKPOINT_STATE"
-           export PIN_HEIGHT=$(head -1 "$CHECKPOINT_STATE")
-           export PIN_TIP=$(rg rev-parse HEAD)
-           export PIN_DIGEST=$(sha256sum "$CHECKPOINT_STATE"|cut -d' ' -f1)
-           wait_height 0 "$((PIN_HEIGHT+2))"
-           rpc 0 "commit?height=$((PIN_HEIGHT+1))" > "$CHECKPOINT_PROOF"
            "$root/app" audit "$repo" "$fmt" "$port"
            refuse(){
             local exp="$1"; shift
@@ -134,6 +144,9 @@ jobs:
            "$root/app" verify "$TRUSTED_GENESIS" "$root/old-proof" "$root/old-state"
            refuse "restart proof refused" env CHECKPOINT_PROOF="$root/old-proof" "${cmd[@]}"
            rg update-ref refs/heads/state "$old" "$PIN_TIP"
+           oldHash=$(sha256sum "$root/old-state"|cut -d' ' -f1)
+           env CHECKPOINT_STATE="$root/old-state" CHECKPOINT_PROOF="$root/old-proof" PIN_HEIGHT="$oldH" PIN_TIP="$old" PIN_DIGEST="$oldHash" "${cmd[@]}" >/dev/null
+           echo "CONTROL $fmt rolling back every trust input accepts an older valid ledger"
            refuse "height pin refused" env CHECKPOINT_STATE="$root/old-state" CHECKPOINT_PROOF="$root/old-proof" "${cmd[@]}"
            rg update-ref refs/heads/state "$PIN_TIP" "$old"
            tree=$(rg rev-parse "$PIN_TIP:")
