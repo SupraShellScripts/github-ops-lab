@@ -290,6 +290,8 @@ jobs:
           }
           EOF
           node check.cjs
+          #!/usr/bin/env bash
+          # Synthetic single-account control. Caller invokes after the witnessed verification step in the SSH workflow.
           set -euo pipefail
           export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
           proof=$(cat certified/proof)
@@ -331,3 +333,23 @@ jobs:
              echo "PASS $vendor $order withdrawn without product in gate branch"
            fi
           done
+          # A stale sibling cannot publish. A new descendant can still be valid Git.
+          ref=refs/heads/gate-withdraw-first
+          resubmitted=$(candidate released "$withdraw")
+          gate push "$url" "$resubmitted:$ref"
+          git clone -q --bare --single-branch --no-tags -b gate-withdraw-first "$url" after
+          git --git-dir=after fsck --strict
+          test "$(git --git-dir=after rev-parse HEAD)" = "$resubmitted"
+          allow_once(){
+           local parent
+           parent=$(git --git-dir="$1" show -s --format=%P HEAD) || return 1
+           test "$parent" = "$start" &&
+           test "$(git --git-dir="$1" rev-parse HEAD)" = "$release" &&
+           test "$(git --git-dir="$1" show HEAD:receipt)" = "$(printf 'released\n%s\n%s' "$proof" "$digest")" &&
+           test "$(git --git-dir="$1" show HEAD:r2.json | sha256sum | cut -d' ' -f1)" = "$digest"
+          }
+          allow_once check-release-first
+          if allow_once after || allow_once check-withdraw-first; then exit 1; fi
+          echo "CONTROL $vendor Git accepted a new descendant after withdrawal"
+          echo "PASS $vendor expected transition refused re-submission and withdrawal"
+          
