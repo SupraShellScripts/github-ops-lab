@@ -115,3 +115,15 @@ jobs:
           printf '%d\nother\n' "$th" > "$root/tampered.txt"
           if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/tampered.txt"; then exit 1; fi
           echo "PASS verified signed next-header proof survives GC and cold native clone; changed state denied"
+          mkdir "$RUNNER_TEMP/git-proof"
+          git --git-dir="$root/cold.git" bundle create "$RUNNER_TEMP/git-proof/certified.bundle" refs/heads/certified
+          cp "$root/trusted.genesis.json" "$RUNNER_TEMP/git-proof/trusted-genesis.json"
+          git --git-dir="$root/cold.git" bundle verify "$RUNNER_TEMP/git-proof/certified.bundle"
+          git bundle list-heads "$RUNNER_TEMP/git-proof/certified.bundle"
+          (cd "$RUNNER_TEMP/git-proof" && sha256sum certified.bundle trusted-genesis.json > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-native-git-proof
+          path: ${{ runner.temp }}/git-proof
+          if-no-files-found: error
+          retention-days: 7
