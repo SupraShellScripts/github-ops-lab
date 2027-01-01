@@ -62,6 +62,13 @@ jobs:
               let r=&rpc["result"];
               let b=read("state.txt").unwrap();
               assert!(valid(&g,r,&b,4));
+              let mut root=Sha256::digest(b"git-history-v1/chain-bNiB6w");
+              for i in 0u64..5 {
+                  let data=if i==4 {b.clone()} else {format!("{i}\ninitial\n").into_bytes()};
+                  root=Sha256::new().chain_update(b"state-v1\0").chain_update(root).chain_update(i.to_be_bytes()).chain_update((data.len() as u64).to_be_bytes()).chain_update(data).finalize();
+              }
+              assert_eq!(format!("{root:x}"),"dd8aaf9e05cc9f11e977ba8d5e0e8dd40b575dfe190c28c56207104e8c838dc6");
+              println!("PASS Rust fixed history vector {root:x}");
               println!("PASS signed header 5 state 4 {:x}",Sha256::digest(&b));
               assert!(!valid(&g,r,b"changed",4));
               assert!(!valid(&g,r,&b,3));
@@ -93,3 +100,98 @@ jobs:
           cargo generate-lockfile
           sha256sum Cargo.lock src/main.rs
           cargo run --locked --quiet
+          cat > history.go <<'END_FILE'
+          package main
+          import("crypto/sha256";"encoding/binary";"fmt";"os";"os/exec";"strings";"bytes")
+          func git(args ...string)[]byte{
+           c:=exec.Command("git",append([]string{"--no-replace-objects","--git-dir="+os.Args[1]},args...)...)
+           b,e:=c.Output();if e!=nil{panic(e)};return b
+          }
+          func main(){
+           if strings.TrimSpace(string(git("rev-parse","--is-shallow-repository")))!="false"{panic("shallow")}
+           ids:=strings.Fields(string(git("rev-list","--reverse",os.Args[2]+"^")))
+           if len(ids)!=5{panic("height")}
+           root:=sha256.Sum256([]byte("git-history-v1/chain-bNiB6w"))
+           for i,id:=range ids{
+            parents:=strings.Fields(string(git("show","-s","--format=%P",id)))
+            if (i==0&&len(parents)!=0)||(i>0&&(len(parents)!=1||parents[0]!=ids[i-1])){panic("lineage")}
+            if string(git("ls-tree","--name-only",id))!="state.txt\n"{panic("tree")}
+            b:=git("cat-file","blob",id+":state.txt")
+            if !bytes.HasPrefix(b,[]byte(fmt.Sprintf("%d\n",i))){panic("sequence")}
+            h:=sha256.New();h.Write([]byte("state-v1\x00"));h.Write(root[:]);binary.Write(h,binary.BigEndian,uint64(i));binary.Write(h,binary.BigEndian,uint64(len(b)));h.Write(b);copy(root[:],h.Sum(nil))
+           }
+           fmt.Printf("%x\n",root)
+          }
+          END_FILE
+          cat > history.mjs <<'END_FILE'
+          import {createHash} from 'node:crypto';
+          import {readFileSync} from 'node:fs';
+          const sha=(...xs)=>xs.reduce((h,x)=>h.update(x),createHash('sha256')).digest();
+          const u=n=>{const b=Buffer.alloc(8);b.writeBigUInt64BE(BigInt(n));return b};
+          let r=sha('git-history-v1/chain-bNiB6w');
+          for(let i=0;i<5;i++){
+           const b=readFileSync(process.argv[2]+'/'+i);
+           r=sha('state-v1\0',r,u(i),u(b.length),b);
+          }
+          console.log(r.toString('hex'));
+          END_FILE
+          cat > history-boundary.sh <<'END_FILE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export GIT_NO_REPLACE_OBJECTS=1
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          echo '3d538d249b772bb435818f033b78280027590971842d8faf19c60f7ab2372fe2  certified.bundle' | sha256sum -c -
+          git clone -q --bare -b certified certified.bundle "$dir/repo"
+          g(){ git --git-dir="$dir/repo" "$@"; }
+          tip=$(g rev-parse HEAD)
+          test "$tip" = 1022f4e6335f1a475a12d3b5e604f05171c49c6b
+          g fsck --strict --full
+          export GIT_AUTHOR_NAME="Fixture" GIT_AUTHOR_EMAIL="fixture@example.invalid" GIT_COMMITTER_NAME="Fixture" GIT_COMMITTER_EMAIL="fixture@example.invalid"
+          fake=$(printf '3\ninvented\n' | g hash-object -w --stdin)
+          tree=$(printf '100644 blob %s\tstate.txt\n' "$fake" | g mktree)
+          third=$(g commit-tree "$tree" -p HEAD~3 -m alternate)
+          fourth=$(g commit-tree "$(g rev-parse HEAD^:)" -p "$third" -m equivalent)
+          alt=$(g commit-tree "$(g rev-parse HEAD:)" -p "$fourth" -m alternate)
+          g update-ref refs/heads/alternate "$alt" ""
+          g fsck --strict --full
+          test "$(g rev-parse HEAD:)" = "$(g rev-parse alternate:)"
+          test "$(g rev-parse HEAD^:)" = "$(g rev-parse alternate^:)"
+          test "$(g rev-parse HEAD~2:)" != "$(g rev-parse alternate~2:)"
+          test "$tip" != "$alt"
+          echo 'PASS counterexample: same signed proof, genesis and current state, different earlier state, both valid in Git. Pinned tip distinguishes.'
+          git init -q --bare --object-format=sha256 "$dir/other"
+          other(){ git --git-dir="$dir/other" "$@"; }
+          parents=()
+          for id in $(g rev-list --reverse HEAD); do
+            tree=$(g ls-tree --name-only "$id" | while read -r name; do
+              blob=$(g cat-file blob "$id:$name" | other hash-object -w --stdin)
+              printf '100644 blob %s\t%s\n' "$blob" "$name"
+            done | other mktree)
+            oid=$(other commit-tree "$tree" "${parents[@]}" -m mirror)
+            parents=(-p "$oid")
+          done
+          other update-ref refs/heads/certified "$oid" ""
+          other symbolic-ref HEAD refs/heads/certified
+          other fsck --strict --full
+          for item in repo:HEAD repo:alternate other:HEAD; do
+            path="$dir/${item%:*}"
+            ref="${item#*:}"
+            out="$dir/$item"
+            mkdir "$out"
+            for id in $(git --git-dir="$path" rev-list --reverse "$ref^"); do
+              git --git-dir="$path" cat-file blob "$id:state.txt" > "$out/$(ls "$out" | wc -l)"
+            done
+            node history.mjs "$out" > "$out/root"
+            cat "$out/root"
+          if test "$ref" = HEAD; then grep -qx dd8aaf9e05cc9f11e977ba8d5e0e8dd40b575dfe190c28c56207104e8c838dc6 "$out/root"; fi
+            if test -x ./hist; then ./hist "$path" "$ref" | cmp - "$out/root"; fi
+          done
+          cmp "$dir/repo:HEAD/root" "$dir/other:HEAD/root"
+          if cmp -s "$dir/repo:HEAD/root" "$dir/repo:alternate/root"; then exit 1; fi
+          echo 'PASS history root crosses Git formats and distinguishes divergent prior state'
+          END_FILE
+          go version
+          gofmt -w history.go
+          go build -o hist history.go
+          bash history-boundary.sh
