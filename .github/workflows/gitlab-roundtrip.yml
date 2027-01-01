@@ -24,12 +24,21 @@ jobs:
           git clone -q --bare -b certified input.bundle original
           want=05f1bf4d458177006dd256123c4891e3252695fd
           test "$(git -C original rev-parse HEAD)" = "$want"
-          image=gitlab/gitlab-ce:18.8.2-ce.0
+          image=gitlab/gitlab-ce@sha256:f6ed2e5b9df47279b16fc0abbc163fca30559d8101b886e80dd09f1edfd383f9
           docker pull "$image"
           docker image inspect --format '{{index .RepoDigests 0}}' "$image"
           docker run -d --name fixture --hostname gitlab.local --shm-size 256m -p 127.0.0.1:13000:80 -p 127.0.0.1:12222:22 -e "GITLAB_OMNIBUS_CONFIG=external_url 'http://gitlab.local'; gitlab_rails['gitlab_shell_ssh_port']=12222; prometheus_monitoring['enable']=false; puma['worker_processes']=0; sidekiq['concurrency']=5; gitlab_rails['usage_ping_enabled']=false; gitlab_rails['gitlab_signup_enabled']=false" "$image"
-          for i in {1..120}; do if curl -sf --max-time 4 http://127.0.0.1:13000/-/readiness >/dev/null; then break; fi; sleep 4; done
-          curl -fsS --max-time 10 http://127.0.0.1:13000/-/readiness
+          ready() { docker exec fixture curl -fsS --max-time 4 -H 'Host: gitlab.local' http://127.0.0.1/-/readiness >/dev/null 2>&1 || curl -fsS --max-time 4 -H 'Host: gitlab.local' http://127.0.0.1:13000/users/sign_in >/dev/null 2>&1; }
+          for i in {1..75}; do
+            if ready; then break; fi
+            if test $((i%15)) = 0; then docker exec fixture gitlab-ctl status || true; fi
+            sleep 4
+          done
+          if ! ready; then
+            docker exec fixture gitlab-ctl status || true
+            docker logs fixture 2>&1 | grep -E 'ERROR:|FATAL:|Error executing action|exception|No space left|not enough memory' | cut -c1-120 | tail -10 || true
+            docker exec fixture gitlab-ctl status postgresql
+          fi
           ssh-keygen -q -t ed25519 -N '' -f fixture_key
           docker cp fixture_key.pub fixture:/tmp/fixture_key.pub
           docker exec fixture gitlab-rails runner 'u=User.find_by_username("root"); p=Projects::CreateService.new(u,{name:"sample",path:"sample",namespace_id:u.namespace.id,visibility_level:0,initialize_with_readme:false}).execute; abort p.errors.full_messages.inspect unless p.persisted?; Key.create!(user:u,title:"Temporary fixture key",key:File.read("/tmp/fixture_key.pub").strip); puts "VERSION #{Gitlab::VERSION} #{p.full_path}"'
