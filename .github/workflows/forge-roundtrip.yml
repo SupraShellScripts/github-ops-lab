@@ -136,6 +136,25 @@ jobs:
            fi
           done
           echo "PASS $vendor API protected denied versus development bytes confirmed"
+          rulepath="$api/$repoapi/branch_protections/certified"
+          setwriters(){
+           curl -fsS --user "fixtureuser:$pass" -H 'Content-Type: application/json' -X PATCH --data "$(jq -cn --argjson list "$1" '{enable_push:true,enable_push_whitelist:true,push_whitelist_usernames:$list}')" "$rulepath" > updated
+           jq -e --argjson list "$1" '(.push_whitelist_usernames|sort)==($list|sort)' updated
+          }
+          setwriters '["fixtureuser","participant"]'
+          git -C contributor push "$url" HEAD:refs/heads/certified
+          want=$new
+          check
+          printf 'held publication\n' >contributor/state.txt
+          git -C contributor -c user.name=Contributor -c user.email=participant@example.invalid commit -am held
+          new=$(git -C contributor rev-parse HEAD)
+          setwriters '["fixtureuser"]'
+          if git -C contributor push "$url" HEAD:refs/heads/certified 2>why; then exit 1;fi
+          grep 'remote rejected' why
+          check
+          git -C contributor push "$url" HEAD:refs/heads/development
+          test "$(git ls-remote "$url" refs/heads/development | cut -f1)" = "$new"
+          echo "PASS $vendor same-key grant then withdrawal blocked held push while development remained writable"
           export GIT_SSH_COMMAND=$owner
           git -C contributor push "$url" HEAD:refs/heads/certified
           test "$(git ls-remote "$url" refs/heads/certified | cut -f1)" = "$new"
