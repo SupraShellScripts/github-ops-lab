@@ -1,0 +1,408 @@
+name: Synthetic signed checkpoint witness and recovery
+on:
+  push:
+    branches: ['rdte/product-receipt-20270101']
+    paths: ['.github/workflows/checkpoint-witness.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  witness:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      pub: ${{ steps.check.outputs.pub }}
+      pin: ${{ steps.check.outputs.pin }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53191627406
+          name: synthetic-native-git-proof
+          path: data
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_NO_REPLACE_OBJECTS=1
+          mkdir src
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name="synthetic-proof"
+          version="0.1.0"
+          edition="2021"
+          [dependencies]
+          base64="=0.22.1"
+          ed25519-dalek="=2.2.0"
+          tendermint="=0.40.4"
+          tendermint-light-client-verifier="=0.40.4"
+          serde_json="=1.0.145"
+          sha2="=0.10.9"
+          EOF
+          cat > src/main.rs <<'EOF'
+          use std::fs::read;
+          use serde_json::Value;
+          use tendermint::{block::signed_header::SignedHeader,validator::Set};
+          use tendermint_light_client_verifier::{ProdVerifier,Verdict,types::UntrustedBlockState};
+          use sha2::{Sha256,Digest};
+          fn valid(g:&Value,r:&Value,bytes:&[u8],height:u64)->bool {
+              if r["canonical"] != true {return false}
+              let Ok(h)=serde_json::from_value::<SignedHeader>(r["signed_header"].clone()) else{return false};
+              let set=Set::without_proposer(serde_json::from_value(g["validators"].clone()).unwrap());
+              if g["chain_id"]!=h.header.chain_id.as_str() || h.header.height.value()!=height+1 ||
+                 h.header.app_hash.as_bytes()!=&Sha256::digest(bytes)[..] {return false}
+              let b=UntrustedBlockState{signed_header:&h,validators:&set,next_validators:Some(&set)};
+              let v=ProdVerifier::default();
+              matches!(v.verify_validator_sets(&b),Verdict::Success) && matches!(v.verify_commit(&b),Verdict::Success)
+          }
+          fn main(){
+              let g:Value=serde_json::from_slice(&read("trusted-genesis.json").unwrap()).unwrap();
+              let rpc:Value=serde_json::from_slice(&read("commit.json").unwrap()).unwrap();
+              let r=&rpc["result"];
+              let b=read("state.txt").unwrap();
+              let profile=std::env::args().nth(1).unwrap();
+              let records=std::fs::read_dir("states").unwrap().count();
+              assert!((2..=1000).contains(&records));
+              let mut value=String::from("initial");
+              let mut prior=String::from("genesis");
+              let mut ordered=Vec::new();
+              let mut all=String::new();
+              for i in 0..records {
+                  let raw=read(format!("states/{i}")).unwrap();
+                  let txt=std::str::from_utf8(&raw).unwrap();
+                  let lines:Vec<&str>=txt.split_terminator('\n').collect();
+                  let batch=match profile.as_str(){
+                     "v2" if i==0=>"-",
+                     "v2"=>lines[2+i],
+                     "v3"=>lines[3],
+                     _=>panic!("unsupported profile")
+                  };
+                  if i==0 {assert_eq!(batch,"-");}
+                  if batch!="-" {
+                     for tx in batch.split(','){
+                         assert!((1..=64).contains(&tx.len()) && tx.bytes().all(|c|c.is_ascii_lowercase()));
+                         ordered.push(tx.to_string());value=tx.to_string();
+                     }
+                  }
+                  if i>0 {all.push_str(batch);all.push('\n');}
+                  let suffix=if profile=="v2"{all.clone()}else{format!("{batch}\n{prior}\n")};
+                  let expected=format!("{i}\n{value}\nprofile-{profile}-epoch-1\n{suffix}");
+                  assert_eq!(txt,expected,"invalid canonical history at {i}");
+                  prior=format!("{:x}",Sha256::digest(&raw));
+                  if i==records-1 {assert_eq!(raw,b);}
+              }
+              let h=(records-1) as u64;
+              assert!(valid(&g,r,&b,h));
+              assert!(!valid(&g,r,&b,h-1));
+              assert!(!valid(&g,r,b"changed",h));
+              println!("PASS Rust {profile} canonical replay records={records} digest={prior} signed header verified");
+              use base64::{Engine as _,engine::general_purpose::STANDARD};
+              use ed25519_dalek::{Signature,VerifyingKey};
+              let der=read("public.der").unwrap();
+              assert_eq!(der.len(),44);
+              assert_eq!(&der[..12],&[48,42,48,5,6,3,43,101,112,3,33,0]);
+              let key=VerifyingKey::from_bytes(der[12..].try_into().unwrap()).unwrap();
+              let mut prev="null".to_owned();
+              let count=std::env::args().nth(2).unwrap().parse::<usize>().unwrap();assert_eq!(ordered.len(),count);
+              let expected_issuer=der[12..].iter().map(|x|format!("{x:02x}")).collect::<String>();
+              assert_eq!(g["app_state"]["publisher"],expected_issuer,"wrong policy issuer");
+              assert_eq!(g["app_state"]["first"],ordered[0],"wrong policy anchor");
+              println!("PASS policy binds publisher and initial release");
+              for (i,condition) in ["assembled","inspected"].iter().take(count).enumerate(){
+                  let rev=i+1;
+                  let raw=read(format!("r{rev}.json")).unwrap();
+                  let doc:Value=serde_json::from_slice(&raw).unwrap();
+                  let product=format!("{{\"model\":\"urn:example:gear\",\"serial\":\"urn:example:unit:42\",\"revision\":{rev},\"previous\":{prev},\"condition\":\"{condition}\"}}");
+                  let sig=doc["signature"].as_str().unwrap();
+                  let canonical=format!("{{\"product\":{product},\"signature\":\"{sig}\"}}");
+                  assert_eq!(canonical.as_bytes(),raw.as_slice(),"product fields or encoding");
+                  let signature=Signature::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+                  key.verify_strict(format!("product-v1\0{product}").as_bytes(),&signature).unwrap();
+                  let hash=Sha256::new().chain_update(b"release-v1\0").chain_update(&raw).finalize();
+                  let tx:String=hash.iter().flat_map(|x|[char::from(b'a'+(x>>4)),char::from(b'a'+(x&15))]).collect();
+                  assert_eq!(ordered[i],tx);
+                  prev=format!("\"{tx}\"");
+              }
+              println!("PASS Rust verifies Ed25519 product releases, typed revision predecessor and {count} ordered ledger digest(s)");
+          }
+          EOF
+          cargo generate-lockfile
+          sha256sum Cargo.lock src/main.rs
+          echo '7fdd0ea8dd4089dc1c4f72e89118190842aaa235a1ff88cce0b99fe9a67fef76  Cargo.lock' | sha256sum -c -
+          cargo build --locked --quiet
+
+          for name in first certified; do
+           mkdir "$name"
+           (
+             cd "$name"
+             count=1
+             if test "$name" = certified; then count=2; fi
+             git clone -q --bare -b "$name" "../data/$name.bundle" proof.git
+             g(){ git --git-dir=proof.git "$@"; }
+             g fsck --full --strict
+             g show HEAD:genesis.json > trusted-genesis.json
+             echo "c014f7c350fbfe08535dfc9117d82da6a336ed3cfed6f486c9b20a683d3c9b83  trusted-genesis.json" | sha256sum -c -
+             files="commit.json,genesis.json,public.der,r1.json,state.txt"
+             if test "$count" = 2; then files="commit.json,genesis.json,public.der,r1.json,r2.json,state.txt"; g show HEAD:r2.json > r2.json; fi
+             test "$(g ls-tree --name-only HEAD | paste -sd,)" = "$files"
+             for item in commit.json state.txt public.der r1.json; do g show "HEAD:$item" > "$item"; done
+             mkdir states
+             idx=0
+             previous=''
+             for id in $(g rev-list --reverse HEAD^); do
+               test "$(g show -s --format=%P "$id")" = "$previous"
+               test "$(g ls-tree --name-only "$id")" = state.txt
+               g cat-file blob "$id:state.txt" > "states/$idx"
+               idx=$((idx+1))
+               previous=$id
+             done
+             test "$(g show -s --format=%P HEAD)" = "$previous"
+             ../target/debug/synthetic-proof v3 "$count"
+             g rev-parse HEAD^ > tip
+             g rev-parse HEAD > proof
+           )
+          done
+          git --git-dir=certified/proof.git merge-base --is-ancestor "$(cat first/tip)" "$(cat certified/tip)"
+          test "$(head -1 first/state.txt)" -lt "$(head -1 certified/state.txt)"
+          echo "PASS two independently verified states share exact ancestry"
+          cat > check.cjs <<'EOF'
+          const crypto=require('node:crypto'),fs=require('node:fs'),assert=require('node:assert/strict');
+          const env=process.env,read=f=>fs.readFileSync(f),hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+          const context=(name)=>{const file=f=>read(name+'/'+f),state=file("state.txt");return ["checkpoint-v1",env.GITHUB_REPOSITORY,env.GITHUB_SHA,env.GITHUB_RUN_ID,env.GITHUB_RUN_ATTEMPT,hash(file("trusted-genesis.json")),state.toString().split("\n")[0],hash(state),file("tip").toString().trim(),file("proof").toString().trim()].join("\n")+"\n"};
+          if(env.GITHUB_JOB==="witness"){
+            const {privateKey,publicKey}=crypto.generateKeyPairSync("ed25519");
+            fs.mkdirSync("anchors");
+            for(const name of ["first","certified"]){
+              const data=Buffer.from(context(name));
+              fs.writeFileSync("anchors/"+name,data);
+              fs.writeFileSync("anchors/"+name+".sig",crypto.sign(null,data,privateKey));
+            }
+            const pub=publicKey.export({format:"der",type:"spki"}).toString("hex");
+            const pin=hash(read("anchors/certified"));
+            fs.appendFileSync(env.GITHUB_OUTPUT,"pub="+pub+"\npin="+pin+"\n");
+            console.log("WITNESS",pub,pin);
+          }else{
+            const pk=crypto.createPublicKey({key:Buffer.from(env.PUB,"hex"),type:"spki",format:"der"});
+            const expected=env.PIN;
+            const current=read("anchors/certified"),old=read("anchors/first");
+            const cs=read("anchors/certified.sig"),os=read("anchors/first.sig");
+            const ok=(name,anchor,sig,pin,key=pk)=>pin===hash(anchor)&&anchor.equals(Buffer.from(context(name)))&&crypto.verify(null,anchor,key,sig);
+            assert(ok("certified",current,cs,expected));
+            assert(!ok("first",current,cs,expected));
+            assert(!ok("first",old,os,expected));
+            assert(!ok("certified",current,cs,""));
+            assert(!ok("certified",current,os,expected));
+            assert(!ok("certified",current,cs,expected,crypto.generateKeyPairSync("ed25519").publicKey));
+            assert(ok("first",old,os,hash(old)));
+            console.log("PASS latest accepted; stale state, stale signed pair, missing pin, substituted signature and wrong witness refused");
+            console.log("CONTROL substituting both historical witness and trusted pin allows the valid older checkpoint");
+            for(const f of ["first","first.sig","certified","certified.sig"])console.log("ANCHOR",f,read("anchors/"+f).toString("base64"));
+            for(const f of ["first","certified"])console.log("DATA",f,read("data/"+f+".bundle").toString("base64"));
+          }
+          EOF
+          node check.cjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-watermarks-${{ github.run_attempt }}
+          path: anchors
+          if-no-files-found: error
+          retention-days: 7
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: witness
+    env:
+      PIN: ${{ needs.witness.outputs.pin }}
+      PUB: ${{ needs.witness.outputs.pub }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53191627406
+          name: synthetic-native-git-proof
+          path: data
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: synthetic-watermarks-${{ github.run_attempt }}
+          path: anchors
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_NO_REPLACE_OBJECTS=1
+          mkdir src
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name="synthetic-proof"
+          version="0.1.0"
+          edition="2021"
+          [dependencies]
+          base64="=0.22.1"
+          ed25519-dalek="=2.2.0"
+          tendermint="=0.40.4"
+          tendermint-light-client-verifier="=0.40.4"
+          serde_json="=1.0.145"
+          sha2="=0.10.9"
+          EOF
+          cat > src/main.rs <<'EOF'
+          use std::fs::read;
+          use serde_json::Value;
+          use tendermint::{block::signed_header::SignedHeader,validator::Set};
+          use tendermint_light_client_verifier::{ProdVerifier,Verdict,types::UntrustedBlockState};
+          use sha2::{Sha256,Digest};
+          fn valid(g:&Value,r:&Value,bytes:&[u8],height:u64)->bool {
+              if r["canonical"] != true {return false}
+              let Ok(h)=serde_json::from_value::<SignedHeader>(r["signed_header"].clone()) else{return false};
+              let set=Set::without_proposer(serde_json::from_value(g["validators"].clone()).unwrap());
+              if g["chain_id"]!=h.header.chain_id.as_str() || h.header.height.value()!=height+1 ||
+                 h.header.app_hash.as_bytes()!=&Sha256::digest(bytes)[..] {return false}
+              let b=UntrustedBlockState{signed_header:&h,validators:&set,next_validators:Some(&set)};
+              let v=ProdVerifier::default();
+              matches!(v.verify_validator_sets(&b),Verdict::Success) && matches!(v.verify_commit(&b),Verdict::Success)
+          }
+          fn main(){
+              let g:Value=serde_json::from_slice(&read("trusted-genesis.json").unwrap()).unwrap();
+              let rpc:Value=serde_json::from_slice(&read("commit.json").unwrap()).unwrap();
+              let r=&rpc["result"];
+              let b=read("state.txt").unwrap();
+              let profile=std::env::args().nth(1).unwrap();
+              let records=std::fs::read_dir("states").unwrap().count();
+              assert!((2..=1000).contains(&records));
+              let mut value=String::from("initial");
+              let mut prior=String::from("genesis");
+              let mut ordered=Vec::new();
+              let mut all=String::new();
+              for i in 0..records {
+                  let raw=read(format!("states/{i}")).unwrap();
+                  let txt=std::str::from_utf8(&raw).unwrap();
+                  let lines:Vec<&str>=txt.split_terminator('\n').collect();
+                  let batch=match profile.as_str(){
+                     "v2" if i==0=>"-",
+                     "v2"=>lines[2+i],
+                     "v3"=>lines[3],
+                     _=>panic!("unsupported profile")
+                  };
+                  if i==0 {assert_eq!(batch,"-");}
+                  if batch!="-" {
+                     for tx in batch.split(','){
+                         assert!((1..=64).contains(&tx.len()) && tx.bytes().all(|c|c.is_ascii_lowercase()));
+                         ordered.push(tx.to_string());value=tx.to_string();
+                     }
+                  }
+                  if i>0 {all.push_str(batch);all.push('\n');}
+                  let suffix=if profile=="v2"{all.clone()}else{format!("{batch}\n{prior}\n")};
+                  let expected=format!("{i}\n{value}\nprofile-{profile}-epoch-1\n{suffix}");
+                  assert_eq!(txt,expected,"invalid canonical history at {i}");
+                  prior=format!("{:x}",Sha256::digest(&raw));
+                  if i==records-1 {assert_eq!(raw,b);}
+              }
+              let h=(records-1) as u64;
+              assert!(valid(&g,r,&b,h));
+              assert!(!valid(&g,r,&b,h-1));
+              assert!(!valid(&g,r,b"changed",h));
+              println!("PASS Rust {profile} canonical replay records={records} digest={prior} signed header verified");
+              use base64::{Engine as _,engine::general_purpose::STANDARD};
+              use ed25519_dalek::{Signature,VerifyingKey};
+              let der=read("public.der").unwrap();
+              assert_eq!(der.len(),44);
+              assert_eq!(&der[..12],&[48,42,48,5,6,3,43,101,112,3,33,0]);
+              let key=VerifyingKey::from_bytes(der[12..].try_into().unwrap()).unwrap();
+              let mut prev="null".to_owned();
+              let count=std::env::args().nth(2).unwrap().parse::<usize>().unwrap();assert_eq!(ordered.len(),count);
+              let expected_issuer=der[12..].iter().map(|x|format!("{x:02x}")).collect::<String>();
+              assert_eq!(g["app_state"]["publisher"],expected_issuer,"wrong policy issuer");
+              assert_eq!(g["app_state"]["first"],ordered[0],"wrong policy anchor");
+              println!("PASS policy binds publisher and initial release");
+              for (i,condition) in ["assembled","inspected"].iter().take(count).enumerate(){
+                  let rev=i+1;
+                  let raw=read(format!("r{rev}.json")).unwrap();
+                  let doc:Value=serde_json::from_slice(&raw).unwrap();
+                  let product=format!("{{\"model\":\"urn:example:gear\",\"serial\":\"urn:example:unit:42\",\"revision\":{rev},\"previous\":{prev},\"condition\":\"{condition}\"}}");
+                  let sig=doc["signature"].as_str().unwrap();
+                  let canonical=format!("{{\"product\":{product},\"signature\":\"{sig}\"}}");
+                  assert_eq!(canonical.as_bytes(),raw.as_slice(),"product fields or encoding");
+                  let signature=Signature::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+                  key.verify_strict(format!("product-v1\0{product}").as_bytes(),&signature).unwrap();
+                  let hash=Sha256::new().chain_update(b"release-v1\0").chain_update(&raw).finalize();
+                  let tx:String=hash.iter().flat_map(|x|[char::from(b'a'+(x>>4)),char::from(b'a'+(x&15))]).collect();
+                  assert_eq!(ordered[i],tx);
+                  prev=format!("\"{tx}\"");
+              }
+              println!("PASS Rust verifies Ed25519 product releases, typed revision predecessor and {count} ordered ledger digest(s)");
+          }
+          EOF
+          cargo generate-lockfile
+          sha256sum Cargo.lock src/main.rs
+          echo '7fdd0ea8dd4089dc1c4f72e89118190842aaa235a1ff88cce0b99fe9a67fef76  Cargo.lock' | sha256sum -c -
+          cargo build --locked --quiet
+
+          for name in first certified; do
+           mkdir "$name"
+           (
+             cd "$name"
+             count=1
+             if test "$name" = certified; then count=2; fi
+             git clone -q --bare -b "$name" "../data/$name.bundle" proof.git
+             g(){ git --git-dir=proof.git "$@"; }
+             g fsck --full --strict
+             g show HEAD:genesis.json > trusted-genesis.json
+             echo "c014f7c350fbfe08535dfc9117d82da6a336ed3cfed6f486c9b20a683d3c9b83  trusted-genesis.json" | sha256sum -c -
+             files="commit.json,genesis.json,public.der,r1.json,state.txt"
+             if test "$count" = 2; then files="commit.json,genesis.json,public.der,r1.json,r2.json,state.txt"; g show HEAD:r2.json > r2.json; fi
+             test "$(g ls-tree --name-only HEAD | paste -sd,)" = "$files"
+             for item in commit.json state.txt public.der r1.json; do g show "HEAD:$item" > "$item"; done
+             mkdir states
+             idx=0
+             previous=''
+             for id in $(g rev-list --reverse HEAD^); do
+               test "$(g show -s --format=%P "$id")" = "$previous"
+               test "$(g ls-tree --name-only "$id")" = state.txt
+               g cat-file blob "$id:state.txt" > "states/$idx"
+               idx=$((idx+1))
+               previous=$id
+             done
+             test "$(g show -s --format=%P HEAD)" = "$previous"
+             ../target/debug/synthetic-proof v3 "$count"
+             g rev-parse HEAD^ > tip
+             g rev-parse HEAD > proof
+           )
+          done
+          git --git-dir=certified/proof.git merge-base --is-ancestor "$(cat first/tip)" "$(cat certified/tip)"
+          test "$(head -1 first/state.txt)" -lt "$(head -1 certified/state.txt)"
+          echo "PASS two independently verified states share exact ancestry"
+          cat > check.cjs <<'EOF'
+          const crypto=require('node:crypto'),fs=require('node:fs'),assert=require('node:assert/strict');
+          const env=process.env,read=f=>fs.readFileSync(f),hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+          const context=(name)=>{const file=f=>read(name+'/'+f),state=file("state.txt");return ["checkpoint-v1",env.GITHUB_REPOSITORY,env.GITHUB_SHA,env.GITHUB_RUN_ID,env.GITHUB_RUN_ATTEMPT,hash(file("trusted-genesis.json")),state.toString().split("\n")[0],hash(state),file("tip").toString().trim(),file("proof").toString().trim()].join("\n")+"\n"};
+          if(env.GITHUB_JOB==="witness"){
+            const {privateKey,publicKey}=crypto.generateKeyPairSync("ed25519");
+            fs.mkdirSync("anchors");
+            for(const name of ["first","certified"]){
+              const data=Buffer.from(context(name));
+              fs.writeFileSync("anchors/"+name,data);
+              fs.writeFileSync("anchors/"+name+".sig",crypto.sign(null,data,privateKey));
+            }
+            const pub=publicKey.export({format:"der",type:"spki"}).toString("hex");
+            const pin=hash(read("anchors/certified"));
+            fs.appendFileSync(env.GITHUB_OUTPUT,"pub="+pub+"\npin="+pin+"\n");
+            console.log("WITNESS",pub,pin);
+          }else{
+            const pk=crypto.createPublicKey({key:Buffer.from(env.PUB,"hex"),type:"spki",format:"der"});
+            const expected=env.PIN;
+            const current=read("anchors/certified"),old=read("anchors/first");
+            const cs=read("anchors/certified.sig"),os=read("anchors/first.sig");
+            const ok=(name,anchor,sig,pin,key=pk)=>pin===hash(anchor)&&anchor.equals(Buffer.from(context(name)))&&crypto.verify(null,anchor,key,sig);
+            assert(ok("certified",current,cs,expected));
+            assert(!ok("first",current,cs,expected));
+            assert(!ok("first",old,os,expected));
+            assert(!ok("certified",current,cs,""));
+            assert(!ok("certified",current,os,expected));
+            assert(!ok("certified",current,cs,expected,crypto.generateKeyPairSync("ed25519").publicKey));
+            assert(ok("first",old,os,hash(old)));
+            console.log("PASS latest accepted; stale state, stale signed pair, missing pin, substituted signature and wrong witness refused");
+            console.log("CONTROL substituting both historical witness and trusted pin allows the valid older checkpoint");
+            for(const f of ["first","first.sig","certified","certified.sig"])console.log("ANCHOR",f,read("anchors/"+f).toString("base64"));
+            for(const f of ["first","certified"])console.log("DATA",f,read("data/"+f+".bundle").toString("base64"));
+          }
+          EOF
+          node check.cjs
