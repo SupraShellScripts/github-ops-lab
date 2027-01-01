@@ -1,0 +1,89 @@
+name: Synthetic Git proof independent Rust replay
+on:
+  push:
+    branches: ['lab/native-proof-rust-20270101']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53186233295
+          name: synthetic-native-git-proof
+          path: proof
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cd proof
+          echo '3d538d249b772bb435818f033b78280027590971842d8faf19c60f7ab2372fe2  certified.bundle' | sha256sum -c -
+          echo '1616eb9be9db9bd18f922ccc3ca051719ce51d3fac0722e88bdb3cb3278fcdba  trusted-genesis.json' | sha256sum -c -
+          git clone -q --bare -b certified certified.bundle cold.git
+          git --git-dir=cold.git fsck --strict --full
+          test "$(git --git-dir=cold.git rev-parse HEAD)" = 1022f4e6335f1a475a12d3b5e604f05171c49c6b
+          for i in genesis.json commit.json state.txt; do git --git-dir=cold.git show HEAD:$i > "$i"; done
+          cmp trusted-genesis.json genesis.json
+          git --git-dir=cold.git show HEAD^:state.txt | cmp - state.txt
+          echo "SYNTHETIC_BUNDLE=$(base64 -w0 certified.bundle)"
+          cat state.txt
+          rustc --version
+          mkdir src
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name="synthetic-proof"
+          version="0.1.0"
+          edition="2021"
+          [dependencies]
+          tendermint="=0.40.4"
+          tendermint-light-client-verifier="=0.40.4"
+          serde_json="=1.0.145"
+          sha2="=0.10.9"
+          EOF
+          cat > src/main.rs <<'EOF'
+          use std::fs::read;
+          use serde_json::Value;
+          use tendermint::{block::signed_header::SignedHeader,validator::Set};
+          use tendermint_light_client_verifier::{ProdVerifier,Verdict,types::UntrustedBlockState};
+          use sha2::{Sha256,Digest};
+          fn valid(g:&Value,r:&Value,bytes:&[u8],height:u64)->bool {
+              if r["canonical"] != true {return false}
+              let Ok(h)=serde_json::from_value::<SignedHeader>(r["signed_header"].clone()) else{return false};
+              let set=Set::without_proposer(serde_json::from_value(g["validators"].clone()).unwrap());
+              if g["chain_id"]!=h.header.chain_id.as_str() || h.header.height.value()!=height+1 ||
+                 h.header.app_hash.as_bytes()!=&Sha256::digest(bytes)[..] {return false}
+              let b=UntrustedBlockState{signed_header:&h,validators:&set,next_validators:Some(&set)};
+              let v=ProdVerifier::default();
+              matches!(v.verify_validator_sets(&b),Verdict::Success) && matches!(v.verify_commit(&b),Verdict::Success)
+          }
+          fn main(){
+              let mut g:Value=serde_json::from_slice(&read("trusted-genesis.json").unwrap()).unwrap();
+              let rpc:Value=serde_json::from_slice(&read("commit.json").unwrap()).unwrap();
+              let r=&rpc["result"];
+              let b=read("state.txt").unwrap();
+              assert!(valid(&g,r,&b,4));
+              println!("PASS signed header 5 state 4 {:x}",Sha256::digest(&b));
+              assert!(!valid(&g,r,b"changed",4));
+              assert!(!valid(&g,r,&b,3));
+              let mut bad=r.clone();
+              for sig in bad["signed_header"]["commit"]["signatures"].as_array_mut().unwrap(){
+                  if let Some(s)=sig["signature"].as_str(){
+                      let t=format!("{}{}",if s.starts_with('A'){"B"}else{"A"},&s[1..]);
+                      sig["signature"]=t.into();
+                  }
+              }
+              let _:SignedHeader=serde_json::from_value(bad["signed_header"].clone()).unwrap();
+              assert!(!valid(&g,&bad,&b,4));
+              let mut other=r.clone();other["canonical"]=false.into();
+              assert!(!valid(&g,&other,&b,4));
+              g["chain_id"]="different".into();
+              assert!(!valid(&g,r,&b,4));
+              println!("PASS rejected altered state, wrong height, syntactically valid corrupt signatures, noncanonical response, wrong chain");
+          }
+          EOF
+          cargo generate-lockfile
+          sha256sum Cargo.lock src/main.rs
+          cargo run --locked --quiet
