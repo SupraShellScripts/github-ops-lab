@@ -1,4 +1,4 @@
-name: Public consensus donor smoke tests
+name: Public consensus donor reactor tests
 on:
   push:
     branches:
@@ -25,4 +25,7 @@ jobs:
           git rev-parse HEAD
           go version
           sha256sum go.mod go.sum
-          go test -mod=readonly -count=1 -timeout=5m -v ./consensus -run '^(TestStateLockNoPOL|TestStateLockPOLRelock|TestStateLockPOLUnlock|TestStateLockPOLUnlockOnUnknownBlock|TestStateLockPOLSafety1|TestStateLockPOLSafety2|TestStateFullRound1|TestStateFullRound2|TestStateSlashingPrevotes|TestStateSlashingPrecommits|TestSignSameVoteTwice|TestDoubleSigning|TestCommitFromPreviousRound)$'
+          go test -mod=readonly ./consensus -list '^TestReactor(Basic|WithEvidence|VotingPowerChange|ValidatorSetChanges)
+
+          go test -mod=readonly -count=1 -timeout=5m -v ./consensus -run '^TestReactor(Basic|WithEvidence|VotingPowerChange|ValidatorSetChanges)
+
