@@ -166,3 +166,82 @@ jobs:
              echo "PASS $profile earlier state substitution refused"
             )
           done
+          cat > fence.sh <<'END'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 LC_ALL=C
+          export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          echo '4fced28f45f092dd1b76024ac4dc6bc2cf3837789ad0e040e8ed854866c9d495  product.bundle' | sha256sum -c -
+          git clone -q --bare -b certified product.bundle "$dir/proof"
+          git --git-dir="$dir/proof" show HEAD:r2.json > "$dir/release"
+          git --git-dir="$dir/proof" show HEAD:r1.json > "$dir/old"
+          digest=$(sha256sum "$dir/release"|cut -d' ' -f1)
+          ref=refs/heads/gate
+          g(){ git --git-dir="$repo" "$@"; }
+          state(){
+           local grant="$1" effect="$2" parent="$3" blob tree
+           blob=$(printf '%s\n%s\n' "$grant" "$effect" | g hash-object -w --stdin)
+           tree=$(printf '100644 blob %s\treceipt\n' "$blob" | g mktree)
+           if test -n "$parent"; then g commit-tree "$tree" -p "$parent" -m gate; else g commit-tree "$tree" -m gate; fi
+          }
+          matches_receipt(){
+           test "$(g show "$ref:receipt" | sed -n 2p)" = "$digest" &&
+           test "$(sha256sum "$1" | cut -d' ' -f1)" = "$digest"
+          }
+          can_publish(){
+           local snapshot
+           snapshot=$(g rev-parse "$ref") || return 1
+           test "$(g show "$snapshot:receipt")" = "$(printf 'published\n%s' "$digest")" &&
+           test "$(sha256sum "$1" | cut -d' ' -f1)" = "$digest"
+          }
+          for fmt in sha1 sha256; do
+           for ordering in retire-first publish-first; do
+            repo="$dir/$fmt-$ordering"
+            git init -q --bare --object-format="$fmt" "$repo"
+            g symbolic-ref HEAD "$ref"
+            start=$(state active pending "")
+            g update-ref "$ref" "$start" ""
+            pending=$(state published "$digest" "$start")
+            stop=$(state retired pending "$start")
+            if can_publish "$dir/release"; then exit 1; fi
+            # Candidate contents never enter the shared object store.
+            candidate=$(g hash-object --stdin < "$dir/release")
+            if g cat-file -e "$candidate" 2>/dev/null; then exit 1; fi
+            if test "$ordering" = retire-first; then
+             g update-ref "$ref" "$stop" "$start"
+             if g update-ref "$ref" "$pending" "$start" 2>"$dir/stale"; then exit 1; fi
+             grep -q 'but expected' "$dir/stale"
+             if can_publish "$dir/release"; then exit 1; fi
+            else
+             g update-ref "$ref" "$pending" "$start"
+             if g update-ref "$ref" "$stop" "$start" 2>"$dir/stale"; then exit 1; fi
+             grep -q 'but expected' "$dir/stale"
+             can_publish "$dir/release"
+             if can_publish "$dir/old"; then exit 1; fi
+             cp "$dir/release" "$dir/delivered"
+             after=$(state retired "$digest" "$pending")
+             g update-ref "$ref" "$after" "$pending"
+             cmp "$dir/release" "$dir/delivered"
+             matches_receipt "$dir/release"
+             if can_publish "$dir/release"; then exit 1; fi
+             echo "PASS $fmt receipt still matches after retirement but fresh release denied"
+            fi
+            tip=$(g rev-parse HEAD)
+            g gc --prune=now
+            git clone -q --bare --no-local "$repo" "$repo.cold"
+            repo="$repo.cold"
+            g fsck --full --strict
+            test "$(g rev-parse HEAD)" = "$tip"
+            test "$(g show HEAD:receipt|head -1)" = retired
+            if can_publish "$dir/release"; then exit 1; fi
+            test "$(g log --format=%H|wc -l)" = "$(if test "$ordering" = retire-first; then echo 2; else echo 3; fi)"
+            if g cat-file -e "$candidate" 2>/dev/null; then exit 1; fi
+            echo "PASS $fmt $ordering prior grant stale, cold receipt retained, no product blob"
+           done
+          done
+          END
+          cp v3/certified.bundle product.bundle
+          sha256sum fence.sh
+          bash fence.sh
