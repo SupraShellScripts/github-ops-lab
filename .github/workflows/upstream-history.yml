@@ -21,6 +21,8 @@ jobs:
           sha256sum upstream.tar.gz
           tar -xzf upstream.tar.gz
           cd "git-$rev"
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends libcurl4-openssl-dev libexpat1-dev libssl-dev zlib1g-dev >/dev/null
           make -s -j4 NO_TCLTK=1 NO_GETTEXT=1 NO_RUST=1 CFLAGS=-O1 all >../build.log 2>&1 || { tail -35 ../build.log; exit 1; }
           ./git version --build-options
           cd t
@@ -31,7 +33,7 @@ jobs:
               log="$RUNNER_TEMP/$format-$suite.tap"
               status=0
               "./$suite" >"$log" 2>&1 || status=$?
-              python3 - "$format" "$suite" "$status" "$log" <<'PY'
+              python3 - "$format" "$suite" "$status" "$log" <<'PY' || failed=1
           import sys,json,re,hashlib
           fmt,suite,status,path=sys.argv[1:]
           raw=open(path,'rb').read()
@@ -45,7 +47,8 @@ jobs:
             rows[tag]+=1
             if tag!='pass':print('DETAIL',fmt,suite,tag,l[:200])
           print('RESULT',json.dumps(rows,sort_keys=True))
-          if plan!=[len(cases)] or not cases or rows['fail'] or int(status):print('INCOMPLETE',fmt,suite,lines[-5:])
+          if plan!=[len(cases)] or not cases or rows['fail'] or int(status):
+              print('INCOMPLETE',fmt,suite,lines[-5:]);sys.exit(1)
           PY
               if test "$status" -ne 0 || ! grep -Eq '^1\.\.[1-9]' "$log"; then failed=1; fi
             done
