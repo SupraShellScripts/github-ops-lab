@@ -2,7 +2,7 @@ name: Native Git consensus application network
 on:
   push:
     branches:
-      - rdte/git-proof-incremental-20270101
+      - rdte/git-product-capsule-20270101
     paths:
       - 'tests/fixtures/git-consensus-network/**'
       - '.github/workflows/git-consensus-network.yml'
@@ -34,6 +34,7 @@ jobs:
           test "$(git -C upstream rev-parse HEAD)" = 5c01e19cd89342a8f9687000be177786f1014b2a
           mkdir upstream/abci/example/gitnetwork
           cp lab/tests/fixtures/git-consensus-network/main.go upstream/abci/example/gitnetwork/
+          verifier="$PWD/lab/tests/fixtures/git-consensus-network/release.mjs"
           cd upstream
           go version
           root=$(mktemp -d)
@@ -73,10 +74,17 @@ jobs:
           sleep 2
           for i in 0 1 2 3; do start "$i"; done
           for i in 0 1 2 3; do wait_height "$i" 3; done
-          tx=$(curl --fail --silent --show-error --max-time 30 'http://127.0.0.1:26760/broadcast_tx_commit?tx=0x776964676574')
+          (cd "$root" && node "$verifier" issue)
+          sha256sum "$root/public.der"
+          for v in 1 2; do
+          digest=$(cat "$root/id$v")
+          encoded=$(printf '%s' "$digest" | od -An -tx1 -v | tr -d ' \n')
+          tx=$(curl --fail --silent --show-error --max-time 30 "http://127.0.0.1:26760/broadcast_tx_commit?tx=0x$encoded")
           printf '%s' "$tx" | jq -e '(.error==null) and ((.result.check_tx.code // 0)==0) and ((.result.tx_result.code // .result.deliver_tx.code // 0)==0) and (.result.height|tonumber>0)' >/dev/null
           th=$(printf '%s' "$tx" | jq -r '.result.height|tonumber')
-          for i in 0 1 2 3; do wait_height "$i" "$((th+2))"; test "$(rpc "$i" 'abci_query?data=0x6b' | jq -er '.result.response.value')" = 'd2lkZ2V0'; done
+          for i in 0 1 2 3; do wait_height "$i" "$((th+2))"; test "$(rpc "$i" 'abci_query?data=0x6b' | jq -er '.result.response.value')" = "$(printf '%s' "$digest" | base64 -w0)"; done
+          echo "PASS network product revision $v at height $th"
+          done
           rpc 0 "commit?height=$((th+1))" > "$root/signed-commit.json"
           for i in 0 1 2 3; do
            while read -r c; do
@@ -101,7 +109,10 @@ jobs:
           b1=$(g hash-object -w --stdin < "$root/trusted.genesis.json")
           b2=$(g hash-object -w --stdin < "$root/signed-commit.json")
           b3=$(g hash-object -w --stdin < "$root/state0.txt")
-          tree=$(printf '100644 blob %s\tgenesis.json\n100644 blob %s\tcommit.json\n100644 blob %s\tstate.txt\n' "$b1" "$b2" "$b3" | g mktree)
+          pk=$(g hash-object -w --stdin < "$root/public.der")
+          r1=$(g hash-object -w --stdin < "$root/r1.json")
+          r2=$(g hash-object -w --stdin < "$root/r2.json")
+          tree=$(printf '100644 blob %s\tgenesis.json\n100644 blob %s\tcommit.json\n100644 blob %s\tstate.txt\n100644 blob %s\tpublic.der\n100644 blob %s\tr1.json\n100644 blob %s\tr2.json\n' "$b1" "$b2" "$b3" "$pk" "$r1" "$r2" | g mktree)
           proof=$(g commit-tree "$tree" -p "${commits[0]}" -m 'synthetic certified state proof')
           g update-ref refs/heads/certified "$proof" ""
           g gc --prune=now
@@ -116,12 +127,18 @@ jobs:
           printf '%d\nother\n' "$th" > "$root/tampered.txt"
           if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/tampered.txt"; then exit 1; fi
           "$root/app" lineage "$root/cold.git" 'refs/heads/certified^' "$root/cold-state.txt"
-          sed '4s/^widget$/invented,widget/' "$root/cold-state.txt" > "$root/substitute"
+          mkdir "$root/view"
+          cold(){ git --git-dir="$root/cold.git" "$@"; }
+          for item in public.der r1.json r2.json; do cold show "refs/heads/certified:$item" > "$root/view/$item"; done
+          cmp "$root/public.der" "$root/view/public.der"
+          for oid in $(cold rev-list --reverse refs/heads/certified^); do cold show "$oid:state.txt" | sed -n 4p; done > "$root/view/events"
+          (cd "$root/view" && node "$verifier" verify)
+          sed '4s/^/invented,/' "$root/cold-state.txt" > "$root/substitute"
           if "$root/app" verify "$root/trusted.genesis.json" "$root/cold-commit.json" "$root/substitute" 2>"$root/error"; then exit 1; fi
           grep 'poststate binding' "$root/error"
           echo "PASS certificate rejects different validated events with identical final value and height"
           before=${commits[0]}
-          g show "$before^:state.txt" | sed -e '2s/^initial$/invented/' -e '4s/^-$/invented/' > "$root/bad-parent"
+          g show "$before^:state.txt" | sed -e '2s/.*/invented/' -e '4s/^-$/invented/' > "$root/bad-parent"
           fake=$(g hash-object -w --stdin < "$root/bad-parent")
           ft=$(printf '100644 blob %s\tstate.txt\n' "$fake" | g mktree)
           fp=$(g commit-tree "$ft" -p "$before^^" -m 'alternate predecessor')
