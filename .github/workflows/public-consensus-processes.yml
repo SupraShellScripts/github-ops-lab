@@ -1,0 +1,91 @@
+name: Public consensus process quorum
+on:
+  push:
+    branches:
+      - rdte/public-consensus-processes-20270101
+    paths:
+      - '.github/workflows/public-consensus-processes.yml'
+permissions:
+  contents: read
+jobs:
+  public-testnet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: cometbft/cometbft
+          ref: 5c01e19cd89342a8f9687000be177786f1014b2a
+          persist-credentials: false
+      - name: Disposable four process loopback testnet
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5c01e19cd89342a8f9687000be177786f1014b2a
+          go version
+          root=$(mktemp -d)
+          declare -a ids pids
+          cleanup(){ for i in 0 1 2 3; do if test -n "${pids[$i]:-}"; then kill "${pids[$i]}" 2>/dev/null || true; fi; done; for i in 0 1 2 3; do if test -n "${pids[$i]:-}"; then wait "${pids[$i]}" 2>/dev/null || true; fi; done; rm -rf "$root"; }
+          trap cleanup EXIT
+          go build -mod=readonly -o "$root/comet" ./cmd/cometbft
+          "$root/comet" testnet --v 4 --o "$root/network" --populate-persistent-peers=false
+          for i in 0 1 2 3; do ids[$i]=$("$root/comet" show-node-id --home "$root/network/node$i"); done
+          test "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l)" = 4
+          for i in 1 2 3; do cmp "$root/network/node0/config/genesis.json" "$root/network/node$i/config/genesis.json"; done
+          sha256sum "$root/network/node0/config/genesis.json"
+          start(){
+           local i=$1 j peers=''
+           for j in 0 1 2 3; do
+            if test "$i" != "$j"; then peers="${peers:+$peers,}${ids[$j]}@127.0.0.1:$((26660+j))"; fi
+           done
+           "$root/comet" start --home "$root/network/node$i" --proxy_app=persistent_kvstore --rpc.laddr "tcp://127.0.0.1:$((26760+i))" --p2p.laddr "tcp://127.0.0.1:$((26660+i))" --p2p.persistent_peers "$peers" --p2p.pex=false >"$root/node$i.log" 2>&1 &
+           pids[$i]=$!
+          }
+          stop(){
+           local i=$1
+           kill "${pids[$i]}" 
+           wait "${pids[$i]}" || true
+           unset 'pids[i]'
+          }
+          rpc(){ local i=$1 endpoint=$2; curl --fail --silent --show-error --max-time 3 "http://127.0.0.1:$((26760+i))/$endpoint" 2>/dev/null; }
+          height(){ rpc "$1" status | jq -er '.result.sync_info.latest_block_height | tonumber'; }
+          wait_height(){
+           local i=$1 target=$2 h
+           for _ in {1..75}; do
+            h=$(height "$i" || true)
+            if [[ "$h" =~ ^[0-9]+$ ]] && ((h>=target)); then return 0; fi
+            if ! kill -0 "${pids[$i]}" 2>/dev/null; then echo "node $i exited"; tail -n 12 "$root/node$i.log"; return 1; fi
+            sleep 1
+           done
+           echo "node $i did not attain height $target"; tail -n 12 "$root/node$i.log"; return 1
+          }
+          hash_at(){ rpc "$1" "block?height=$2" | jq -er '.result.block_id.hash | select(length==64)'; }
+          for i in 0 1 2 3; do start "$i"; done
+          for i in 0 1 2 3; do wait_height "$i" 3; done
+          h0=$(hash_at 0 2)
+          for i in 1 2 3; do test "$(hash_at "$i" 2)" = "$h0"; done
+          echo "PASS four separate validator processes agree at height 2 hash $h0"
+          stop 2
+          stop 3
+          sleep 5
+          base=$(height 0)
+          sleep 8
+          test "$(height 0)" = "$base"
+          test "$(height 1)" = "$base"
+          echo "PASS two-of-four no new finality at height $base"
+          start 2
+          target=$((base+2))
+          for i in 0 1 2; do wait_height "$i" "$target"; done
+          h1=$(hash_at 0 "$target")
+          for i in 1 2; do test "$(hash_at "$i" "$target")" = "$h1"; done
+          echo "PASS three-of-four resumed and agree at height $target hash $h1"
+          start 3
+          wait_height 3 "$target"
+          test "$(hash_at 3 "$target")" = "$h1"
+          echo "PASS stopped validator recovered matching committed history"
+          # Broadcast synthetic key-value transaction and independently query committed bytes.
+          tx=$(curl --fail --silent --show-error --max-time 30 'http://127.0.0.1:26760/broadcast_tx_commit?tx=0x6B3D76')
+          printf '%s' "$tx" | jq -e '(.error==null) and ((.result.check_tx.code // 0)==0) and ((.result.tx_result.code // .result.deliver_tx.code // 0)==0) and (.result.height|tonumber>0)' >/dev/null
+          th=$(printf '%s' "$tx" | jq -r '.result.height|tonumber')
+          for i in 0 1 2 3; do wait_height "$i" "$((th+1))"; test "$(rpc "$i" 'abci_query?data=0x6b' | jq -er '.result.response.value')" = 'dg=='; done
+          echo "PASS all four queried committed synthetic tx at height $th"
