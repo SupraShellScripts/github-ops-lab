@@ -27,23 +27,22 @@ import (
 // A public synthetic fixture: one text value on a native Git ref.
 // This is an application-method test, not a production ledger or consensus implementation.
 const ref = "refs/heads/state"
-type state struct {height int64; value string; events string}
-func (s state) bytes() []byte {return []byte(fmt.Sprintf("%d\n%s\nprofile-v2-epoch-1\n%s",s.height,s.value,s.events))}
+type state struct {height int64; value string; events,prior string}
+func (s state) bytes() []byte {return []byte(fmt.Sprintf("%d\n%s\nprofile-v3-epoch-1\n%s\n%s\n",s.height,s.value,s.events,s.prior))}
 func (s state) hash() []byte {x:=sha256.Sum256(s.bytes());return x[:]}
 func valid(s string) bool {
  if len(s)<1 || len(s)>64 {return false}; for _,c:=range []byte(s){if c<'a'||c>'z'{return false}};return true
 }
 func parse(b []byte)(state,error){
- a:=strings.Split(string(b),"\n");if len(a)<4||a[2]!="profile-v2-epoch-1"||a[len(a)-1]!=""||!valid(a[1]){return state{},fmt.Errorf("state encoding")}
+ a:=strings.Split(string(b),"\n");if len(a)!=6||a[2]!="profile-v3-epoch-1"||a[5]!=""||!valid(a[1]){return state{},fmt.Errorf("state encoding")}
  h,e:=strconv.ParseInt(a[0],10,64);if e!=nil||h<0{return state{},fmt.Errorf("state height")}
- if h!=int64(len(a)-4){return state{},fmt.Errorf("sequence length")}
- value:="initial"
- for _,line:=range a[3:len(a)-1]{
-   if line=="-"{continue}
-   for _,tx:=range strings.Split(line,","){if !valid(tx){return state{},fmt.Errorf("invalid history")};value=tx}
+ if h==0 && (a[1]!="initial"||a[3]!="-"||a[4]!="genesis"){return state{},fmt.Errorf("genesis")}
+ if h>0 {p,e:=hex.DecodeString(a[4]);if e!=nil||len(p)!=32||hex.EncodeToString(p)!=a[4]{return state{},fmt.Errorf("prior")}}
+ if a[3]!="-"{
+  txs:=strings.Split(a[3],",");for _,tx:=range txs{if !valid(tx){return state{},fmt.Errorf("tx")}}
+  if txs[len(txs)-1]!=a[1]{return state{},fmt.Errorf("replay mismatch")}
  }
- if value!=a[1]{return state{},fmt.Errorf("replay mismatch")}
- s:=state{h,a[1],strings.Join(a[3:],"\n")};if !bytes.Equal(s.bytes(),b){return state{},fmt.Errorf("state canonical")};return s,nil
+ s:=state{h,a[1],a[3],a[4]};if !bytes.Equal(s.bytes(),b){return state{},fmt.Errorf("state canonical")};return s,nil
 }
 type App struct {
  abci.BaseApplication
@@ -68,7 +67,7 @@ func build(repo,parent string,s state)(string,error){
 func openRepo(r,fmtName string)(*App,error){
  if _,e:=os.Stat(r);os.IsNotExist(e){
   if out,e:=exec.Command("git","init","-q","--bare","--object-format="+fmtName,r).CombinedOutput();e!=nil{return nil,fmt.Errorf("init %v %s",e,out)}
-  c,e:=build(r,"",state{0,"initial",""});if e!=nil{return nil,e}
+  c,e:=build(r,"",state{0,"initial","-","genesis"});if e!=nil{return nil,e}
   if _,e=git(r,nil,"update-ref",ref,c,"");e!=nil{return nil,e}
   if _,e=git(r,nil,"symbolic-ref","HEAD",ref);e!=nil{return nil,e}
  }else if e!=nil{return nil,e}
@@ -96,10 +95,10 @@ func (a *App) FinalizeBlock(_ context.Context,r *abci.RequestFinalizeBlock)(*abc
  a.mu.Lock();defer a.mu.Unlock();s,c,e:=a.current();if e!=nil{return nil,e}
  if r.Height!=s.height+1{return nil,fmt.Errorf("unexpected height")}
  if a.pending!=""{return nil,fmt.Errorf("already pending")}
- s.height=r.Height;results:=make([]*abci.ExecTxResult,len(r.Txs))
+ s.prior=hex.EncodeToString(s.hash());s.height=r.Height;results:=make([]*abci.ExecTxResult,len(r.Txs))
  for i,tx:=range r.Txs{if !valid(string(tx)){return nil,fmt.Errorf("invalid tx")};s.value=string(tx);results[i]=&abci.ExecTxResult{Code:abci.CodeTypeOK}}
  line:="-";if len(r.Txs)>0{line=string(bytes.Join(r.Txs,[]byte(",")))}
- s.events+=line+"\n"
+ s.events=line
  p,e:=build(a.repo,c,s);if e!=nil{return nil,e}
  a.pending=p;a.expected=c
  return &abci.ResponseFinalizeBlock{TxResults:results,AppHash:s.hash()},nil
@@ -133,6 +132,15 @@ func verify(genesis,receipt,statefile string)error{
 func run()error{
  if len(os.Args)<2{return fmt.Errorf("serve REPO FORMAT ADDRESS or verify GENESIS RECEIPT STATE")}
  switch os.Args[1]{
+ case "scale":
+  current:=state{0,"initial","-","genesis"}
+  total,full,history:=0,0,0
+  for i:=1;i<=100000;i++{
+   current=state{int64(i),"widget","widget",hex.EncodeToString(current.hash())}
+   b:=current.bytes();t,e:=parse(b);if e!=nil||t!=current{return fmt.Errorf("roundtrip")}
+   total+=len(b);history+=len("widget\n");full+=len(fmt.Sprintf("%d\nwidget\nprofile-v2-epoch-1\n",i))+history
+   if i==1000||i==10000||i==100000{fmt.Printf("SCALE events=%d v2Logical=%d v3Logical=%d root=%x\n",i,full,total,current.hash())}
+  };return nil
  case "lineage":
   if len(os.Args)!=5{return fmt.Errorf("lineage args")}
   repo,tip:=os.Args[2],os.Args[3]
@@ -140,15 +148,15 @@ func run()error{
   final,e:=parse(expected);if e!=nil{return e}
   ids,e:=git(repo,nil,"rev-list","--reverse",tip);if e!=nil{return e}
   list:=strings.Fields(string(ids));if int64(len(list))!=final.height+1{return fmt.Errorf("depth")}
-  prev:=""
+  prev:="genesis";value:="initial"
   for i,c:=range list{
    obj,e:=git(repo,nil,"cat-file","commit",c);if e!=nil{return e}
    parents:=[]string{};for _,line:=range strings.Split(strings.SplitN(string(obj),"\n\n",2)[0],"\n"){if strings.HasPrefix(line,"parent "){parents=append(parents,line[7:])}}
    if (i==0&&len(parents)!=0)||(i>0&&(len(parents)!=1||parents[0]!=list[i-1])){return fmt.Errorf("parent")}
    b,e:=git(repo,nil,"cat-file","blob",c+":state.txt");if e!=nil{return e}
    t,e:=parse(b);if e!=nil{return e}
-   if t.height!=int64(i)||!strings.HasPrefix(t.events,prev){return fmt.Errorf("history mismatch")}
-   prev=t.events
+   if t.height!=int64(i)||t.prior!=prev||(t.events=="-"&&t.value!=value){return fmt.Errorf("history mismatch")}
+   prev=hex.EncodeToString(t.hash());value=t.value
    if i==len(list)-1&&!bytes.Equal(b,expected){return fmt.Errorf("tip binding")}
   }
   fmt.Println("PASS verified ordered history and replay");return nil
