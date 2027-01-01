@@ -1,0 +1,37 @@
+name: Native Git application boundary
+on:
+  push:
+    branches:
+      - rdte/git-state-machine-20270101
+    paths:
+      - 'tests/fixtures/git-state-machine/**'
+      - '.github/workflows/git-state-machine.yml'
+permissions:
+  contents: read
+jobs:
+  boundary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: lab
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: cometbft/cometbft
+          ref: 5c01e19cd89342a8f9687000be177786f1014b2a
+          path: upstream
+          persist-credentials: false
+      - name: Native Git app method conformance
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum lab/tests/fixtures/git-state-machine/app_test.go
+          test "$(git -C upstream rev-parse HEAD)" = 5c01e19cd89342a8f9687000be177786f1014b2a
+          mkdir upstream/abci/example/gitfixture
+          cp lab/tests/fixtures/git-state-machine/app_test.go upstream/abci/example/gitfixture/
+          cd upstream
+          go version
+          git --version
+          go test -mod=readonly -count=1 -race -v ./abci/example/gitfixture
