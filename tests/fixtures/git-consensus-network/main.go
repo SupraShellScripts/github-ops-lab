@@ -203,6 +203,42 @@ func verify(genesis,receipt,statefile string)error{
  fmt.Printf("verified header=%d state=%d digest=%s\n",r.Header.Height,s.height,hex.EncodeToString(s.hash()))
  return nil
 }
+func replayLineage(repo,tip string,expected []byte)error{
+  final,e:=parse(expected);if e!=nil{return e}
+  ids,e:=git(repo,nil,"rev-list","--reverse",tip);if e!=nil{return e}
+  list:=strings.Fields(string(ids));if int64(len(list))!=final.height+1{return fmt.Errorf("depth")}
+  prev:="genesis";value:="initial"
+  for i,c:=range list{
+   obj,e:=git(repo,nil,"cat-file","commit",c);if e!=nil{return e}
+   parents:=[]string{};for _,line:=range strings.Split(strings.SplitN(string(obj),"\n\n",2)[0],"\n"){if strings.HasPrefix(line,"parent "){parents=append(parents,line[7:])}}
+   if (i==0&&len(parents)!=0)||(i>0&&(len(parents)!=1||parents[0]!=list[i-1])){return fmt.Errorf("parent")}
+   b,e:=git(repo,nil,"cat-file","blob",c+":state.txt");if e!=nil{return e}
+   t,e:=parse(b);if e!=nil{return e}
+   if t.height!=int64(i)||t.prior!=prev||(t.events=="-"&&t.value!=value){return fmt.Errorf("history mismatch")}
+   prev=hex.EncodeToString(t.hash());value=t.value
+   if i==len(list)-1&&!bytes.Equal(b,expected){return fmt.Errorf("tip binding")}
+  }
+  fmt.Println("PASS verified ordered history and replay");return nil
+}
+func checkRestart(a *App)error{
+ genesis:=os.Getenv("TRUSTED_GENESIS")
+ raw,e:=os.ReadFile(genesis);if e!=nil{return e}
+ if fmt.Sprintf("%x",sha256.Sum256(raw))!=os.Getenv("GENESIS_SHA256"){return fmt.Errorf("untrusted genesis")}
+ doc,e:=ctypes.GenesisDocFromFile(genesis);if e!=nil{return e}
+ p,e:=policy(doc.AppState);if e!=nil||p!=a.policy{return fmt.Errorf("restart policy mismatch")}
+ current,tip,e:=a.current();if e!=nil{return e}
+ if os.Getenv("PIN_HEIGHT")!=strconv.FormatInt(current.height,10){return fmt.Errorf("height pin refused")}
+ if os.Getenv("PIN_TIP")!=tip{return fmt.Errorf("physical pin refused")}
+ if os.Getenv("PIN_DIGEST")!=hex.EncodeToString(current.hash()){return fmt.Errorf("digest pin refused")}
+ if e=replayLineage(a.repo,tip,current.bytes());e!=nil{return e}
+ checkpoint:=os.Getenv("CHECKPOINT_STATE")
+ b,e:=os.ReadFile(checkpoint);if e!=nil{return e}
+ if !bytes.Equal(b,current.bytes()){return fmt.Errorf("state checkpoint mismatch")}
+ if e=verify(genesis,os.Getenv("CHECKPOINT_PROOF"),checkpoint);e!=nil{return fmt.Errorf("restart proof refused: %w",e)}
+ _,t,e:=a.current();if e!=nil||t!=tip{return fmt.Errorf("state changed during recovery")}
+ fmt.Printf("PASS verified restart at height %d tip %s\n",current.height,tip)
+ return nil
+}
 func run()error{
  if len(os.Args)<2{return fmt.Errorf("serve REPO FORMAT ADDRESS or verify GENESIS RECEIPT STATE")}
  switch os.Args[1]{
@@ -219,26 +255,19 @@ func run()error{
   if len(os.Args)!=5{return fmt.Errorf("lineage args")}
   repo,tip:=os.Args[2],os.Args[3]
   expected,e:=os.ReadFile(os.Args[4]);if e!=nil{return e}
-  final,e:=parse(expected);if e!=nil{return e}
-  ids,e:=git(repo,nil,"rev-list","--reverse",tip);if e!=nil{return e}
-  list:=strings.Fields(string(ids));if int64(len(list))!=final.height+1{return fmt.Errorf("depth")}
-  prev:="genesis";value:="initial"
-  for i,c:=range list{
-   obj,e:=git(repo,nil,"cat-file","commit",c);if e!=nil{return e}
-   parents:=[]string{};for _,line:=range strings.Split(strings.SplitN(string(obj),"\n\n",2)[0],"\n"){if strings.HasPrefix(line,"parent "){parents=append(parents,line[7:])}}
-   if (i==0&&len(parents)!=0)||(i>0&&(len(parents)!=1||parents[0]!=list[i-1])){return fmt.Errorf("parent")}
-   b,e:=git(repo,nil,"cat-file","blob",c+":state.txt");if e!=nil{return e}
-   t,e:=parse(b);if e!=nil{return e}
-   if t.height!=int64(i)||t.prior!=prev||(t.events=="-"&&t.value!=value){return fmt.Errorf("history mismatch")}
-   prev=hex.EncodeToString(t.hash());value=t.value
-   if i==len(list)-1&&!bytes.Equal(b,expected){return fmt.Errorf("tip binding")}
-  }
-  fmt.Println("PASS verified ordered history and replay");return nil
+  return replayLineage(repo,tip,expected)
  case "verify": if len(os.Args)!=5{return fmt.Errorf("verify args")};return verify(os.Args[2],os.Args[3],os.Args[4])
- case "serve":
+ case "serve","restart","audit":
   if len(os.Args)!=5{return fmt.Errorf("serve args")}
+  _,statErr:=os.Stat(os.Args[2])
+  if os.Args[1]=="serve"&&!os.IsNotExist(statErr){return fmt.Errorf("existing state requires restart")}
+  if os.Args[1]!="serve"&&statErr!=nil{return fmt.Errorf("recovery requires existing state")}
   a,e:=openRepo(os.Args[2],os.Args[3]);if e!=nil{return e}
   raw,e:=os.ReadFile(os.Getenv("RELEASE_POLICY"));if e!=nil{return e};a.policy,e=policy(raw);if e!=nil{return e}
+  if os.Args[1]!="serve"{
+   if e=checkRestart(a);e!=nil{return e}
+   if os.Args[1]=="audit"{return nil}
+  }
   svc,e:=abcisrv.NewServer(os.Args[4],"socket",a);if e!=nil{return e};svc.SetLogger(cmtlog.NewNopLogger())
   if e=svc.Start();e!=nil{return e};ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM);defer stop();<-ctx.Done();return svc.Stop()
  default:return fmt.Errorf("unknown command")
