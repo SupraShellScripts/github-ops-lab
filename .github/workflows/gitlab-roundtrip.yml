@@ -29,7 +29,7 @@ jobs:
           docker image inspect --format '{{index .RepoDigests 0}}' "$image"
           docker run -d --name fixture --hostname gitlab.local --shm-size 256m -p 127.0.0.1:13000:80 -p 127.0.0.1:12222:22 -e "GITLAB_OMNIBUS_CONFIG=external_url 'http://gitlab.local'; gitlab_rails['gitlab_shell_ssh_port']=12222; prometheus_monitoring['enable']=false; puma['worker_processes']=0; sidekiq['concurrency']=5; gitlab_rails['usage_ping_enabled']=false; gitlab_rails['gitlab_signup_enabled']=false" "$image"
           for i in {1..70}; do
-            if docker exec fixture gitlab-ctl status puma >/dev/null 2>&1 && docker exec fixture gitlab-ctl status gitaly >/dev/null 2>&1 && docker exec fixture gitlab-ctl status sshd >/dev/null 2>&1; then break; fi
+            if docker exec fixture test -s /opt/gitlab/etc/gitlab-rails-rc && docker exec fixture gitlab-ctl status puma 2>/dev/null | grep -q '^run: puma:' && docker exec fixture test -S /var/opt/gitlab/gitlab-rails/sockets/gitlab.socket; then break; fi
             sleep 4
           done
           docker exec fixture gitlab-ctl status
