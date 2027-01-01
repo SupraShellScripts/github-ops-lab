@@ -2,7 +2,7 @@ name: Native Git consensus application network
 on:
   push:
     branches:
-      - rdte/git-product-capsule-20270101
+      - rdte/product-validation-20270101
     paths:
       - 'tests/fixtures/git-consensus-network/**'
       - '.github/workflows/git-consensus-network.yml'
@@ -33,7 +33,7 @@ jobs:
           sha256sum lab/tests/fixtures/git-consensus-network/main.go
           test "$(git -C upstream rev-parse HEAD)" = 5c01e19cd89342a8f9687000be177786f1014b2a
           mkdir upstream/abci/example/gitnetwork
-          cp lab/tests/fixtures/git-consensus-network/main.go upstream/abci/example/gitnetwork/
+          cp lab/tests/fixtures/git-consensus-network/*.go upstream/abci/example/gitnetwork/
           verifier="$PWD/lab/tests/fixtures/git-consensus-network/release.mjs"
           cd upstream
           go version
@@ -41,9 +41,18 @@ jobs:
           declare -a ids pids apps commits formats
           cleanup(){ for i in 0 1 2 3; do for p in "${pids[$i]:-}" "${apps[$i]:-}"; do if test -n "$p"; then kill "$p" 2>/dev/null || true; fi; done; done; for i in 0 1 2 3; do for p in "${pids[$i]:-}" "${apps[$i]:-}"; do if test -n "$p"; then wait "$p" 2>/dev/null || true; fi; done; done; rm -rf "$root"; }
           trap cleanup EXIT
+          (cd "$root" && node "$verifier" issue)
+          export RELEASE_POLICY="$root/policy.json" FIX="$root"
+          gofmt -w abci/example/gitnetwork/*.go
+          go test -mod=readonly -v -count=1 ./abci/example/gitnetwork
           go build -mod=readonly -o "$root/comet" ./cmd/cometbft
           go build -mod=readonly -o "$root/app" ./abci/example/gitnetwork
           "$root/comet" testnet --v 4 --o "$root/network" --populate-persistent-peers=false
+          for i in 0 1 2 3; do
+           file="$root/network/node$i/config/genesis.json"
+           jq --slurpfile policy "$root/policy.json" '.app_state=$policy[0]' "$file" > "$file.tmp"
+           mv "$file.tmp" "$file"
+          done
           formats=(sha1 sha256 sha1 sha256)
           for i in 0 1 2 3; do
            ids[$i]=$("$root/comet" show-node-id --home "$root/network/node$i")
@@ -74,11 +83,27 @@ jobs:
           sleep 2
           for i in 0 1 2 3; do start "$i"; done
           for i in 0 1 2 3; do wait_height "$i" 3; done
-          (cd "$root" && node "$verifier" issue)
           sha256sum "$root/public.der"
+          deny(){
+            local name="$1" why="$2" hex result
+            hex=$(od -An -tx1 -v "$root/$name.json" | tr -d ' \n')
+            result=$(rpc 0 "broadcast_tx_sync?tx=0x$hex")
+            printf '%s' "$result" | jq -e --arg reason "$why" '.error==null and .result.code==1 and .result.log==$reason' >/dev/null || { echo "$name unexpected $result"; return 1; }
+            echo "PASS live admission refused $name at $why"
+          }
+          deny foreign signature
+          deny identity identity
+          deny duplicate canonical
+          deny modified signature
+          deny condition first
           for v in 1 2; do
+          if test "$v" = 2; then
+            deny wrongparent successor
+            deny skip successor
+            deny regress successor
+          fi
           digest=$(cat "$root/id$v")
-          encoded=$(printf '%s' "$digest" | od -An -tx1 -v | tr -d ' \n')
+          encoded=$(od -An -tx1 -v "$root/r$v.json" | tr -d ' \n')
           tx=$(curl --fail --silent --show-error --max-time 30 "http://127.0.0.1:26760/broadcast_tx_commit?tx=0x$encoded")
           printf '%s' "$tx" | jq -e '(.error==null) and ((.result.check_tx.code // 0)==0) and ((.result.tx_result.code // .result.deliver_tx.code // 0)==0) and (.result.height|tonumber>0)' >/dev/null
           th=$(printf '%s' "$tx" | jq -r '.result.height|tonumber')
