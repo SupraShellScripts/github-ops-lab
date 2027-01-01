@@ -10,9 +10,22 @@ if(process.argv[2]==="issue"){
  let previous=null;
  for(let revision=1;revision<=2;revision++){
   const p={model:"urn:example:gear",serial:"urn:example:unit:42",revision,previous,condition:revision===1?"assembled":"inspected"};
+  const emit=(name,x,sk=privateKey)=>write(name,encode({product:x,signature:sign(null,message(x),sk).toString("base64")}));
+  if(revision===1){
+   emit("foreign.json",p,generateKeyPairSync("ed25519").privateKey);
+   emit("identity.json",{...p,serial:"urn:example:unit:43"});
+   emit("condition.json",{...p,condition:"inspected"});
+  }else{
+   emit("wrongparent.json",{...p,previous:"a".repeat(64)});
+   emit("skip.json",{...p,revision:3});
+   emit("regress.json",{...p,condition:"assembled"});
+  }
   const r=encode({product:p,signature:sign(null,message(p),privateKey).toString("base64")});
   write("r"+revision+".json",r);previous=id(r);write("id"+revision,previous);
  }
+ write("policy.json",encode({publisher:read("public.der").subarray(-32).toString("hex"),first:read("id1","utf8")}));
+ write("duplicate.json",read("r1.json","utf8").replace('{"product":','{"product":null,"product":'));
+ write("modified.json",read("r1.json","utf8").replace("assembled","inspected"));
 }else{
  const key=createPublicKey({key:read("public.der"),format:"der",type:"spki"});
  const readRelease=b=>{
