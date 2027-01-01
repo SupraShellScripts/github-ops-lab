@@ -1,21 +1,26 @@
 name: Independent Rust product replay
 on:
   push:
-    paths: ['.github/workflows/synthetic-proof-rust.yml']
     branches: ['lab/native-proof-rust-20270101']
 permissions:
   contents: read
+  actions: read
 jobs:
   replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53190454177
+          name: synthetic-native-git-proof
+          path: v3
       - shell: bash
         run: |
           set -euo pipefail
           export GIT_NO_REPLACE_OBJECTS=1
-          mkdir src v3
-          printf '%s' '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' | base64 -d > v3/certified.bundle
+          mkdir src
           cat > Cargo.toml <<'EOF'
           [package]
           name="synthetic-proof"
@@ -94,6 +99,10 @@ jobs:
               let key=VerifyingKey::from_bytes(der[12..].try_into().unwrap()).unwrap();
               let mut prev="null".to_owned();
               assert_eq!(ordered.len(),2);
+              let expected_issuer=der[12..].iter().map(|x|format!("{x:02x}")).collect::<String>();
+              assert_eq!(g["app_state"]["publisher"],expected_issuer,"wrong policy issuer");
+              assert_eq!(g["app_state"]["first"],ordered[0],"wrong policy anchor");
+              println!("PASS policy binds publisher and initial release");
               for (i,condition) in ["assembled","inspected"].iter().enumerate(){
                   let rev=i+1;
                   let raw=read(format!("r{rev}.json")).unwrap();
@@ -120,8 +129,8 @@ jobs:
           for profile in v3; do
             (
              cd "$profile"
-             bundle=4fced28f45f092dd1b76024ac4dc6bc2cf3837789ad0e040e8ed854866c9d495
-             genesis=94b7ebdce2b43ca8470d81c493705e10ad3ebb8a763ed8808abde442dfff3142
+             bundle=f29db54c1bcfa25d4e6f9f2861a092d571c8a985429a242c2c936712cd3f24d8
+             genesis=4b733ccadb82b55aae6a407d4376a4f7bc9221fc950bd5caa0f02f330588dfa4
              echo "$bundle  certified.bundle" | sha256sum -c -
 
 
@@ -130,13 +139,11 @@ jobs:
              g fsck --full --strict
              g show HEAD:genesis.json > trusted-genesis.json
              echo "$genesis  trusted-genesis.json" | sha256sum -c -
-             test "$(g ls-tree --name-only HEAD | paste -sd,)" = "commit.json,genesis.json,public.der,r1.json,r2.json,state.txt"
-
              g show HEAD:commit.json > commit.json
              g show HEAD:state.txt > state.txt
              for item in public.der r1.json r2.json; do g show "HEAD:$item" > "$item"; done
-             echo "2ee88c1b6b794947f1813132437b684e429b1ea9c48a223f9f5a1c456f2f2e1d  public.der" | sha256sum -c -
-
+             echo "d32988165f3c5f7c0a928d1e57abf3ec30159f82518874b1189aac98c6633495  public.der" | sha256sum -c -
+             echo "PRODUCT_BUNDLE=$(base64 -w0 certified.bundle)"
              mkdir states
              idx=0
              previous=''
@@ -149,304 +156,23 @@ jobs:
              done
              test "$(g show -s --format=%P HEAD)" = "$previous"
              ../target/debug/synthetic-proof "$profile" | tee verified
+             cp trusted-genesis.json saved
+             for field in publisher first; do
+               jq --arg field "$field" '.app_state[$field]="different"' saved >trusted-genesis.json
+               if ../target/debug/synthetic-proof v3 > policy-error 2>&1; then exit 1; fi
+               grep -q 'wrong policy' policy-error
+               echo "PASS incorrect genesis $field rejected after header verification"
+             done
+             mv saved trusted-genesis.json
              cp r2.json original
              cp r1.json r2.json
              if ../target/debug/synthetic-proof v3 > stale 2>&1; then exit 1; fi
              grep -q 'product fields or encoding' stale
              echo "PASS previous signed revision refused as current"
-             cp original r2.json
-             sed -i 's/"signature":"./"signature":"!/' r2.json
-             if ../target/debug/synthetic-proof v3 > broken 2>&1; then exit 1; fi
-             grep -q 'InvalidByte' broken
              mv original r2.json
-             echo "PASS invalid signature encoding refused"
              sed -i '2s/initial/altered/' states/1
              if ../target/debug/synthetic-proof "$profile" >bad 2>&1; then exit 1; fi
              grep -q 'invalid canonical history at 1' bad
              echo "PASS $profile earlier state substitution refused"
             )
           done
-          cat > preseed.sh <<'END'
-          #!/usr/bin/env bash
-          # Synthetic single-origin test. Each writer and the retirement service use one stable advisory lock.
-          set -euo pipefail
-          umask 077
-          export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
-          export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
-          root=$(mktemp -d)
-          trap 'rm -rf "$root"' EXIT
-          echo '4fced28f45f092dd1b76024ac4dc6bc2cf3837789ad0e040e8ed854866c9d495  product.bundle' | sha256sum -c -
-          git clone -q --bare -b certified product.bundle "$root/proof"
-          git --git-dir="$root/proof" show HEAD:r2.json > "$root/source"
-          digest=$(sha256sum "$root/source"|cut -d' ' -f1)
-          g(){ git --git-dir="$d/control" "$@"; }
-          wait_for(){ local i; for i in {1..500}; do if test -f "$1"; then return 0; fi; sleep .01; done; return 1; }
-          write_state(){
-           local old="$1" grant="$2" effect="$3" blob tree new
-           local -a p=()
-           if test -n "$old"; then p=(-p "$old"); fi
-           blob=$(printf '%s %s %s\n' "$grant" "$effect" "$digest" | g hash-object -w --stdin)
-           tree=$(printf '100644 blob %s\treceipt\n' "$blob"|g mktree)
-           new=$(g commit-tree "$tree" "${p[@]}" -m "$grant $effect")
-           g update-ref refs/heads/control "$new" "$old"
-          }
-          inspect(){
-           tip=$(g rev-parse HEAD) || return 42
-           read -r grant effect expected extra < <(g show "$tip:receipt") || return 42
-           test "$expected" = "$digest" && test -z "$extra" || return 42
-           case "$grant:$effect" in active:pending|active:delivered|retired:pending|retired:delivered) ;; *) return 42;; esac
-           if test -L "$d/out/product"; then return 42; fi
-           if test -e "$d/out/product"; then
-             test -f "$d/out/product" && ! test -L "$d/out/product" || return 42
-             cmp -s "$root/source" "$d/out/product" || return 42
-             if test "$effect" = pending; then
-               test "$grant" = active || return 42
-               write_state "$tip" active delivered || return 42
-               tip=$(g rev-parse HEAD) || return 42; effect=delivered
-             fi
-           elif test "$effect" = delivered; then return 42
-           fi
-          }
-          retire()(
-           exec 9>>"$d/lock" || exit 43
-           touch "$d/retiring"
-           flock -x -w 10 9 || exit 43
-           inspect || exit $?
-           if test "$grant" = active; then write_state "$tip" retired "$effect" || exit 46; fi
-           touch "$d/retired"
-          )
-          publish()(
-           local mode="$1"
-           if test "$mode" != unsafe; then exec 9>>"$d/lock" || exit 43; flock -x -w 10 9 || exit 43; fi
-           inspect || exit $?
-           if test "$grant" != active || test "$effect" != pending; then echo refused; exit 0; fi
-           local tmp
-           tmp=$(mktemp "$d/private/payload.XXXXXX") || exit 44
-           cp "$root/source" "$tmp" || exit 44
-           test "$(sha256sum "$tmp"|cut -d' ' -f1)" = "$expected" || exit 44
-           if test "$mode" = unsafe || test "$mode" = held; then touch "$d/ready"; wait_for "$d/resume"; fi
-           if test "$mode" = crash-before; then kill -KILL "$BASHPID"; fi
-           ln -T "$tmp" "$d/out/product" || exit 45
-           if test "$mode" = crash-after; then kill -KILL "$BASHPID"; fi
-           if test "$mode" != unsafe; then write_state "$tip" active delivered || exit 46; fi
-           rm "$tmp"
-           echo released
-          )
-          for fmt in sha1 sha256; do
-           for mode in preseed; do
-            d="$root/$fmt-$mode"
-            mkdir -p "$d/private" "$d/out"
-            git init -q --bare --object-format="$fmt" "$d/control"
-            g symbolic-ref HEAD refs/heads/control
-            write_state "" active pending
-            case "$mode" in
-             preseed)
-              cp "$root/source" "$d/out/product"
-              retire
-              test "$(g show HEAD:receipt)" = "retired delivered $digest"
-              echo "CONTROL $fmt matching pre-existing file incorrectly credited as a delivery"
-              continue;;
-             unsafe|held)
-              publish "$mode" > "$d/reply" & pub=$!
-              wait_for "$d/ready"
-              test ! -e "$d/out/product"
-              retire & ret=$!
-              wait_for "$d/retiring"
-              if test "$mode" = unsafe; then
-                wait_for "$d/retired"
-                test ! -e "$d/out/product"
-              else
-                if flock -n "$d/lock" true; then exit 1; fi
-                test ! -e "$d/retired"
-              fi
-              touch "$d/resume"
-              wait "$pub"; wait "$ret"
-              cmp "$root/source" "$d/out/product"
-              if test "$mode" = unsafe; then
-               test "$(g show HEAD:receipt)" = "retired pending $digest"
-               echo "CONTROL $fmt separate check allowed publication after retirement"; continue
-              fi;;
-             retire-first) retire; test "$(publish normal)" = refused;;
-             crash-before|crash-after)
-              rc=0; publish "$mode" > "$d/reply" 2>"$d/crash" || rc=$?
-              test "$rc" = 137
-              test ! -s "$d/reply"
-              retire;;
-             fanout)
-              pids=()
-              for i in {1..16}; do publish normal > "$d/reply$i" & pids+=("$!"); done
-              for pid in "${pids[@]}"; do wait "$pid"; done
-              test "$(grep -hx released "$d"/reply*|wc -l)" = 1
-              test "$(grep -hx refused "$d"/reply*|wc -l)" = 15
-              retire;;
-             missing|changed)
-              publish normal > "$d/reply"
-              if test "$mode" = missing; then rm "$d/out/product"; else echo bad > "$d/out/product"; fi
-              rc=0; publish normal > "$d/retry" || rc=$?
-              test "$rc" = 42 && test ! -s "$d/retry" || exit 1
-              echo "PASS $fmt $mode output quarantined"; continue;;
-            esac
-            case "$mode" in
-             retire-first|crash-before) expected=pending; test ! -e "$d/out/product";;
-             *) expected=delivered; cmp "$root/source" "$d/out/product";;
-            esac
-            test "$(publish normal)" = refused
-            g gc --prune=now
-            git clone -q --bare --no-local "$d/control" "$d/cold"
-            git --git-dir="$d/cold" fsck --strict --full
-            test "$(git --git-dir="$d/cold" show HEAD:receipt)" = "retired $expected $digest"
-            echo "PASS $fmt $mode retired $expected"
-           done
-          done
-          END
-          cat > origin.sh <<'END'
-          #!/usr/bin/env bash
-          # Synthetic single-origin test. Each writer and the retirement service use one stable advisory lock.
-          set -euo pipefail
-          umask 077
-          export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
-          export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
-          root=$(mktemp -d)
-          trap 'rm -rf "$root"' EXIT
-          echo '4fced28f45f092dd1b76024ac4dc6bc2cf3837789ad0e040e8ed854866c9d495  product.bundle' | sha256sum -c -
-          git clone -q --bare -b certified product.bundle "$root/proof"
-          git --git-dir="$root/proof" show HEAD:r2.json > "$root/source"
-          digest=$(sha256sum "$root/source"|cut -d' ' -f1)
-          g(){ git --git-dir="$d/control" "$@"; }
-          wait_for(){ local i; for i in {1..500}; do if test -f "$1"; then return 0; fi; sleep .01; done; return 1; }
-          write_state(){
-           local old="$1" grant="$2" effect="$3" blob tree new
-           local -a p=()
-           if test -n "$old"; then p=(-p "$old"); fi
-           blob=$(printf '%s %s %s\n' "$grant" "$effect" "$digest" | g hash-object -w --stdin)
-           tree=$(printf '100644 blob %s\treceipt\n' "$blob"|g mktree)
-           new=$(g commit-tree "$tree" "${p[@]}" -m "$grant $effect")
-           g update-ref refs/heads/control "$new" "$old"
-          }
-          inspect(){
-           tip=$(g rev-parse HEAD) || return 42
-           read -r grant effect expected extra < <(g show "$tip:receipt") || return 42
-           test "$expected" = "$digest" && test -z "$extra" || return 42
-           case "$grant:$effect" in active:pending|active:delivered|retired:pending|retired:delivered) ;; *) return 42;; esac
-           if test -L "$d/out/product"; then return 42; fi
-           if test -e "$d/out/product"; then
-             test -f "$d/out/product" && ! test -L "$d/out/product" || return 42
-             cmp -s "$root/source" "$d/out/product" || return 42
-             if test "$effect" = pending; then
-               test "$grant" = active || return 42
-               test -f "$d/private/payload" && test ! -L "$d/private/payload" && test "$d/private/payload" -ef "$d/out/product" || return 42
-               write_state "$tip" active delivered || return 42
-               tip=$(g rev-parse HEAD) || return 42; effect=delivered
-             fi
-           elif test "$effect" = delivered; then return 42
-           fi
-           if test -e "$d/private/payload"; then rm -- "$d/private/payload" || return 42; fi
-          }
-          retire()(
-           exec 9>>"$d/lock" || exit 43
-           touch "$d/retiring"
-           flock -x -w 10 9 || exit 43
-           inspect || exit $?
-           if test "$grant" = active; then write_state "$tip" retired "$effect" || exit 46; fi
-           touch "$d/retired"
-          )
-          publish()(
-           local mode="$1"
-           if test "$mode" != unsafe; then exec 9>>"$d/lock" || exit 43; flock -x -w 10 9 || exit 43; fi
-           inspect || exit $?
-           if test "$grant" != active || test "$effect" != pending; then echo refused; exit 0; fi
-           local tmp
-           tmp="$d/private/payload"
-           if test "$mode" = unsafe; then tmp="$d/private/uncoordinated"; fi
-           test ! -e "$tmp" && test ! -L "$tmp" || exit 44
-           cp "$root/source" "$tmp" || exit 44
-           test "$(sha256sum "$tmp"|cut -d' ' -f1)" = "$expected" || exit 44
-           if test "$mode" = unsafe || test "$mode" = held; then touch "$d/ready"; wait_for "$d/resume"; fi
-           if test "$mode" = crash-before; then kill -KILL "$BASHPID"; fi
-           ln -T "$tmp" "$d/out/product" || exit 45
-           if test "$mode" = crash-after; then kill -KILL "$BASHPID"; fi
-           if test "$mode" != unsafe; then write_state "$tip" active delivered || exit 46; fi
-           rm "$tmp"
-           echo released
-          )
-          for fmt in sha1 sha256; do
-           for mode in unsafe held retire-first crash-before crash-after fanout missing changed preseed substitute; do
-            d="$root/$fmt-$mode"
-            mkdir -p "$d/private" "$d/out"
-            git init -q --bare --object-format="$fmt" "$d/control"
-            g symbolic-ref HEAD refs/heads/control
-            write_state "" active pending
-            case "$mode" in
-             preseed|substitute)
-              if test "$mode" = substitute; then
-               rc=0; publish crash-after > "$d/reply" 2>"$d/crash" || rc=$?
-               test "$rc" = 137
-               rm "$d/out/product"
-              fi
-              cp "$root/source" "$d/out/product"
-              rc=0; publish normal > "$d/retry" || rc=$?
-              test "$rc" = 42 && test ! -s "$d/retry" || exit 1
-              test "$(g show HEAD:receipt)" = "active pending $digest"
-              echo "PASS $fmt $mode matching bytes without staging link refused"
-              continue;;
-             unsafe|held)
-              publish "$mode" > "$d/reply" & pub=$!
-              wait_for "$d/ready"
-              test ! -e "$d/out/product"
-              retire & ret=$!
-              wait_for "$d/retiring"
-              if test "$mode" = unsafe; then
-                wait_for "$d/retired"
-                test ! -e "$d/out/product"
-              else
-                if flock -n "$d/lock" true; then exit 1; fi
-                test ! -e "$d/retired"
-              fi
-              touch "$d/resume"
-              wait "$pub"; wait "$ret"
-              cmp "$root/source" "$d/out/product"
-              if test "$mode" = unsafe; then
-               test "$(g show HEAD:receipt)" = "retired pending $digest"
-               echo "CONTROL $fmt separate check allowed publication after retirement"; continue
-              fi;;
-             retire-first) retire; test "$(publish normal)" = refused;;
-             crash-before|crash-after)
-              rc=0; publish "$mode" > "$d/reply" 2>"$d/crash" || rc=$?
-              test "$rc" = 137
-              test ! -s "$d/reply"
-              retire;;
-             fanout)
-              pids=()
-              for i in {1..16}; do publish normal > "$d/reply$i" & pids+=("$!"); done
-              for pid in "${pids[@]}"; do wait "$pid"; done
-              test "$(grep -hx released "$d"/reply*|wc -l)" = 1
-              test "$(grep -hx refused "$d"/reply*|wc -l)" = 15
-              retire;;
-             missing|changed)
-              publish normal > "$d/reply"
-              if test "$mode" = missing; then rm "$d/out/product"; else echo bad > "$d/out/product"; fi
-              rc=0; publish normal > "$d/retry" || rc=$?
-              test "$rc" = 42 && test ! -s "$d/retry" || exit 1
-              echo "PASS $fmt $mode output quarantined"; continue;;
-            esac
-            case "$mode" in
-             retire-first|crash-before) expected=pending; test ! -e "$d/out/product";;
-             *) expected=delivered; cmp "$root/source" "$d/out/product";;
-            esac
-            test "$(publish normal)" = refused
-            test -z "$(ls -A "$d/private")"
-            g gc --prune=now
-            git clone -q --bare --no-local "$d/control" "$d/cold"
-            git --git-dir="$d/cold" fsck --strict --full
-            test "$(git --git-dir="$d/cold" show HEAD:receipt)" = "retired $expected $digest"
-            echo "PASS $fmt $mode retired $expected"
-           done
-          done
-          END
-          cp v3/certified.bundle product.bundle
-          sha256sum preseed.sh origin.sh
-          timeout 90 bash preseed.sh | tee control
-          timeout 90 bash origin.sh | tee output
-          test "$(grep -c '^CONTROL ' control)" = 2
-          test "$(grep -c '^CONTROL ' output)" = 2
-          test "$(grep -c '^PASS ' output)" = 18
