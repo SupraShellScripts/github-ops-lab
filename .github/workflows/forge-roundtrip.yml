@@ -119,6 +119,23 @@ jobs:
           check
           test -z "$(git ls-remote "$url" refs/heads/side)"
           echo "PASS $vendor protected rejection atomic no side effect"
+          blob=$(git -C original rev-parse HEAD:state.txt)
+          for target in certified apitest; do
+           if test "$target" = apitest; then git -C original push "$url" HEAD:refs/heads/apitest; fi
+           data=$(jq -cn --arg b "$target" --arg s "$blob" --arg v "$(printf 'fixture API change\n'|base64)" '{branch:$b,message:"test fixture",sha:$s,content:$v}')
+           code=$(curl -sS --user "participant:$second" -H 'Content-Type: application/json' -X PUT --data "$data" -o response -w '%{http_code}' "$api/$repoapi/contents/state.txt")
+           echo "OBSERVED $vendor $target API $code"
+           if test "$target" = certified; then
+             check
+             case "$code" in 403|405|409|422) ;; *) exit 1;; esac
+             jq -r .message response | cut -c1-160
+           else
+             case "$code" in 200|201) ;; *) exit 1;; esac
+             git -C contributor fetch "$url" refs/heads/apitest
+             test "$(git -C contributor show FETCH_HEAD:state.txt)" = 'fixture API change'
+           fi
+          done
+          echo "PASS $vendor API protected denied versus development bytes confirmed"
           export GIT_SSH_COMMAND=$owner
           git -C contributor push "$url" HEAD:refs/heads/certified
           test "$(git ls-remote "$url" refs/heads/certified | cut -f1)" = "$new"
