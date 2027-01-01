@@ -1,0 +1,28 @@
+name: Public consensus donor smoke tests
+on:
+  push:
+    branches:
+      - rdte/public-consensus-donor-20270101
+    paths:
+      - '.github/workflows/public-consensus-donor.yml'
+permissions:
+  contents: read
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: cometbft/cometbft
+          ref: 5c01e19cd89342a8f9687000be177786f1014b2a
+          persist-credentials: false
+      - name: Pinned public upstream consensus tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5c01e19cd89342a8f9687000be177786f1014b2a
+          git rev-parse HEAD
+          go version
+          sha256sum go.mod go.sum
+          go test -mod=readonly -count=1 -timeout=5m -v ./consensus -run '^(TestStateLockNoPOL|TestStateLockPOLRelock|TestStateLockPOLUnlock|TestStateLockPOLUnlockOnUnknownBlock|TestStateLockPOLSafety1|TestStateLockPOLSafety2|TestStateFullRound1|TestStateFullRound2|TestStateSlashingPrevotes|TestStateSlashingPrecommits|TestSignSameVoteTwice|TestDoubleSigning|TestCommitFromPreviousRound)$'
