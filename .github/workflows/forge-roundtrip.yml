@@ -160,3 +160,37 @@ jobs:
           test "$(git ls-remote "$url" refs/heads/certified | cut -f1)" = "$new"
           echo "CONTROL $vendor allowed account can publish uncertified Git descendant"
           
+          post user/repos '{"name":"restored","private":true,"auto_init":false,"default_branch":"main"}' > secondary.json
+          restored=ssh://git@127.0.0.1:12222/fixtureuser/restored.git
+          git -C checked push "$restored" HEAD:refs/heads/main HEAD:refs/heads/certified
+          test "$(git ls-remote "$restored" refs/heads/certified | cut -f1)" = "$(git -C original rev-parse HEAD)"
+          curl -fsS --user "fixtureuser:$pass" "$api/repos/fixtureuser/restored/branch_protections" | jq -e 'length==0'
+          echo "CONTROL $vendor bundle restore preserved history but no server policies"
+          for branch in directonly restricted; do
+           git -C original push "$url" HEAD:refs/heads/$branch
+           allowed=false
+           if test "$branch" = restricted; then allowed=true; fi
+           data=$(jq -cn --arg b "$branch" --argjson m "$allowed" '{rule_name:$b,branch_name:$b,enable_push:false,enable_merge_whitelist:$m,merge_whitelist_usernames:["fixtureuser"]}')
+           post "$repoapi/branch_protections" "$data" >merge-rule
+           jq -e --argjson m "$allowed" '.enable_merge_whitelist==$m' merge-rule
+           data=$(jq -cn --arg b "$branch" '{title:"fixture proposal",base:$b,head:"development"}')
+           collab --data "$data" "$api/$repoapi/pulls" >pr
+           id=$(jq -er .number pr)
+           for i in {1..15}; do
+             if collab "$api/$repoapi/pulls/$id" | jq -e '.mergeable==true'; then break; fi
+             sleep 1
+           done
+           collab "$api/$repoapi/pulls/$id" | jq -e '.mergeable==true'
+           code=$(curl -sS --user "participant:$second" -H 'Content-Type: application/json' --data '{"Do":"merge"}' "$api/$repoapi/pulls/$id/merge" -o merged -w '%{http_code}')
+           git -C contributor fetch "$url" refs/heads/$branch
+           tip=$(git -C contributor rev-parse FETCH_HEAD)
+           echo "OBSERVED $vendor $branch merge API $code tip $tip"
+           if test "$branch" = restricted; then
+              test "$tip" = "$(git -C original rev-parse HEAD)"
+              case "$code" in 403|405|409) ;; *) exit 1;; esac
+              echo "PASS $vendor restricted merge refused and exact tip unchanged"
+           elif test "$tip" != "$(git -C original rev-parse HEAD)"; then
+              git -C contributor merge-base --is-ancestor "$new" "$tip"
+              echo "CONTROL $vendor direct push restriction allowed collaborator merge"
+           fi
+          done
