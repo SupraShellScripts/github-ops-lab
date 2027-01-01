@@ -86,3 +86,21 @@ jobs:
           test "$(git -C checked rev-parse HEAD)" = "$want"
           git -C checked fsck --strict --full
           echo "PASS $vendor bundle after local GC"
+          git clone -q -b certified "$url" normal
+          if git -C normal show-ref --verify --quiet refs/synthetic/proof; then exit 1; fi
+          test "$(git -C normal rev-parse HEAD)" = "$want"
+          echo "PASS $vendor default refspec preserved branch without custom ref"
+          git -C normal push origin HEAD:refs/heads/fftest
+          printf 'uncertified\n' >normal/state.txt
+          git -C normal add state.txt
+          git -C normal -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm change
+          git -C normal push origin HEAD:refs/heads/fftest
+          git clone -q --bare -b fftest "$url" confirm
+          git -C confirm fsck --strict --full
+          test "$(git -C confirm diff --name-only "$want" HEAD)" = state.txt
+          test "$(git -C confirm rev-parse HEAD^)" = "$want"
+          echo "CONTROL $vendor accepted uncertified state change by fast-forward"
+          if git -C normal push --atomic origin HEAD:refs/heads/atomic1 HEAD~2:refs/heads/atomic2 2>why; then exit 1; fi
+          grep -Eq 'non-fast-forward|atomic push failed' why
+          for n in atomic1 atomic2 certified; do test "$(git ls-remote "$url" refs/heads/$n | cut -f1)" = "$want"; done
+          echo "PASS $vendor atomic refusal left both tips and certified unchanged"
