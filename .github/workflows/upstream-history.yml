@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ["2.56.1"]
+        version: ["2.47.3"]
     runs-on: ubuntu-24.04
     timeout-minutes: 14
     steps:
@@ -34,13 +34,12 @@ jobs:
           cd src
           sudo apt-get -qq update
           sudo apt-get -qq install --no-install-recommends libssl-dev zlib1g-dev >/dev/null
-          make -s -j4 WITH_BREAKING_CHANGES=1 NO_CURL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 NO_RUST=1 CFLAGS=-O1 all >../build.log 2>&1 || { tail -35 ../build.log; exit 1; }
+          make -s -j4 NO_PTHREADS=1 NO_CURL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 NO_RUST=1 CFLAGS=-O1 all >../build.log 2>&1 || { tail -35 ../build.log; exit 1; }
           ./git version --build-options
-          ./git version --build-options | grep -Fx 'default-hash: sha256'
           cd t
           suites=(t5300-pack-object.sh)
           failed=0
-          for format in sha256; do
+          for format in sha1 sha256; do
             export GIT_TEST_DEFAULT_HASH="$format"
             for suite in "${suites[@]}"; do
               log="$RUNNER_TEMP/$format-$suite.tap"
@@ -59,7 +58,7 @@ jobs:
             tag='skip' if re.search(r'#\s*skip',l,re.I) else ('todo' if l.startswith('not ') else 'xpass') if re.search(r'#\s*TODO',l,re.I) else 'fail' if l.startswith('not ') else 'pass'
             rows[tag]+=1
             if tag!='pass':print('DETAIL',fmt,suite,tag,l[:200])
-          wanted=['show-index works OK outside a repository']
+          wanted=['index-pack --threads=N or pack.threads=N warns when no pthreads','pack-objects --threads=N or pack.threads=N warns when no pthreads']
           for title in wanted:
               matches=[l for l in cases if l.endswith(title) and l.startswith('ok ') and '# skip' not in l.lower()]
               if len(matches)!=1: print('INCOMPLETE',title,lines[-6:]);sys.exit(1)
